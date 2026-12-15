@@ -52,6 +52,8 @@ npm run build
 ```
 
 ## 3. Deploy ke Cloudflare Pages
+Alamat aplikasi: https://opnamearea.pages.dev/
+
 1. Di Cloudflare Dashboard → Workers & Pages, buat Pages project baru dan pilih **Connect to Git**.
 2. Pilih repository `opnamearea-netizen/Opnamearea`, branch `main`, dan preset **Vite**.
 3. Isi build command `npm run build` dan output directory `dist`.
