@@ -3,7 +3,7 @@
 Aplikasi stock opname per toko dengan React + Vite + Supabase.
 
 ## Fitur yang sudah ada
-- Login email/password Supabase dan pendaftaran akun.
+- Login email/password Supabase (akun dibuat lewat Supabase Authentication).
 - Import daftar stok IMEI melalui CSV.
 - Pemilihan toko berdasarkan profil pengguna.
 - Sesi opname aktif, penyimpanan hasil, dan riwayat sesi.
