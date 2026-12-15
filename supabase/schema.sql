@@ -116,6 +116,14 @@ create policy "insert scans for assigned store" on public.imei_scans
     and store_id in (select store_id from public.profiles where id = auth.uid())
   );
 
+create policy "update scans for assigned store" on public.imei_scans
+  for update to authenticated using (
+    store_id in (select store_id from public.profiles where id = auth.uid())
+  ) with check (
+    scanned_by = auth.uid()
+    and store_id in (select store_id from public.profiles where id = auth.uid())
+  );
+
 create policy "read stock for assigned store" on public.stock_items
   for select to authenticated using (
     store_id in (select store_id from public.profiles where id = auth.uid())

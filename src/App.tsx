@@ -210,33 +210,37 @@ export default function App() {
     if (!/^[0-9A-Za-z]{8,20}$/.test(code)) { notify("Format IMEI tidak valid.", "bad"); return; }
     const row = stock.find(item => item.imei === code);
     if (!row) {
-      await supabase?.from("scan_events").insert({
+      const { error } = await supabase!.from("scan_events").insert({
         session_id: activeSession.id, store_id: storeId, imei: code,
         result: "unlisted", method, scanned_by: session.user.id
       });
+      if (error) { notify(`IMEI tidak terdaftar; gagal menyimpan log: ${error.message}`, "bad"); return; }
       notify(`IMEI ${code} tidak terdaftar dalam stok toko.`, "bad");
       return;
     }
     if (row.found) {
       setDuplicates(value => value + 1);
-      await supabase?.from("scan_events").insert({
+      const { error } = await supabase!.from("scan_events").insert({
         session_id: activeSession.id, store_id: storeId, imei: code,
         result: "duplicate", method, scanned_by: session.user.id
       });
+      if (error) { notify(`Duplikat terdeteksi; gagal menyimpan log: ${error.message}`, "bad"); return; }
       notify(`IMEI ${code} sudah pernah dihitung.`, "bad");
       return;
     }
     const time = new Date().toISOString();
-    setStock(rows => rows.map(item => item.imei === code ? { ...item, found: true, method, time } : item));
-    await supabase?.from("scan_events").insert({
+    const { error: eventError } = await supabase!.from("scan_events").insert({
       session_id: activeSession.id, store_id: storeId, imei: code,
       result: "found", method, scanned_by: session.user.id
     });
-    await supabase?.from("imei_scans").insert({
+    if (eventError) { notify(`Gagal menyimpan log scan: ${eventError.message}`, "bad"); return; }
+    const { error: scanError } = await supabase!.from("imei_scans").upsert({
       imei: code, store_id: storeId, brand: row.brand === "-" ? null : row.brand,
       device_type: row.type === "-" ? null : row.type, scanned_by: session.user.id,
-      session_id: activeSession.id
-    });
+      session_id: activeSession.id, scanned_at: time
+    }, { onConflict: "store_id,imei" });
+    if (scanError) { notify(`Scan tercatat pada sesi tetapi gagal memperbarui riwayat IMEI: ${scanError.message}`, "bad"); return; }
+    setStock(rows => rows.map(item => item.imei === code ? { ...item, found: true, method, time } : item));
     notify(`IMEI ${code} berhasil dihitung.`, "good");
   }
 
