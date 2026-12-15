@@ -51,12 +51,12 @@ Untuk cek build:
 npm run build
 ```
 
-## 3. Deploy ke GitHub Pages
-Workflow `.github/workflows/deploy.yml` akan build dan deploy otomatis setiap ada push ke `main`.
-
-Alamat aplikasi: https://opnamearea-netizen.github.io/Opnamearea/
-
-Project repository harus mengizinkan GitHub Actions pada Settings → Actions → General. Workflow membangun `dist` dengan URL Supabase dan publishable key frontend; jangan menggantinya dengan `service_role` atau secret key. Supabase tetap mengandalkan RLS untuk pembatasan akses.
+## 3. Deploy ke Cloudflare Pages
+1. Di Cloudflare Dashboard → Workers & Pages, buat Pages project baru dan pilih **Connect to Git**.
+2. Pilih repository `opnamearea-netizen/Opnamearea`, branch `main`, dan preset **Vite**.
+3. Isi build command `npm run build` dan output directory `dist`.
+4. Tambahkan environment variables `VITE_SUPABASE_URL` dan `VITE_SUPABASE_ANON_KEY` untuk Production (serta Preview jika dipakai). Gunakan URL project dan publishable/anon key, bukan `service_role` atau secret key.
+5. Simpan konfigurasi dan deploy. Push berikutnya ke `main` akan memicu deployment otomatis.
 
 ## Catatan biaya dan batasan
 GitHub Free, Cloudflare Pages Free, Supabase Free, dan VS Code dapat digunakan tanpa biaya langganan selama berada dalam kuota dan ketentuan gratis masing-masing layanan. Kuota, kebijakan, dan ketersediaan layanan dapat berubah. Supabase Free dapat menjeda project yang tidak aktif; cek ketentuan terbaru sebelum dipakai operasional.
