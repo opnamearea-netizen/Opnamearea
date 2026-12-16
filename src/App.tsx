@@ -1436,6 +1436,7 @@ export default function App() {
               </tr>)}
             </tbody></table>
           </div>}
+          {message.text !== "Siap digunakan." && <div className={`status ${message.type}`} role="status" aria-live="polite">{message.text}</div>}
           <div className="table-wrap"><table><thead><tr><th>Nama / ID akun</th><th>Role</th><th>Toko</th><th>Aksi</th></tr></thead>
             <tbody>{profiles.map(row => <tr key={row.id}><td>{row.full_name || row.email || row.id}<small className="sub-cell">{row.email || row.id}</small></td>
               <td><select value={row.role} onChange={event => updateProfileDraft(row.id, "role", event.target.value)} disabled={row.id === profile.id}>
