@@ -5,7 +5,7 @@ Aplikasi stock opname per toko dengan React + Vite + Supabase.
 ## Fitur yang sudah ada
 - Login Supabase dengan role Super Admin, TSH, Store Leader, dan Karyawan.
 - Profil karyawan baru dibuat otomatis; Super Admin menetapkan toko dan hak akses sebelum mereka dapat beroperasi.
-- Import stok IMEI dari CSV atau template Excel: serial dipilih berurutan dari `ManufSerialNumber`, `SN Fisik`, lalu `Serial Number`; baris tanpa ketiganya dilewati. Data barang non-IMEI dibaca dari sheet `master data non imei` dengan `Actual Inventory` sebagai jumlah stok sistem.
+- Import stok IMEI dari CSV atau template Excel: serial dipilih berurutan dari `ManufSerialNumber`, `SN Fisik`, lalu `Serial Number`; penanda apostrof Excel di depan serial diabaikan agar cocok dengan barcode/QR, dan baris tanpa serial dilewati. Data barang non-IMEI dibaca dari sheet `master data non imei` dengan `Actual Inventory` sebagai jumlah stok sistem.
 - Banyak toko dan pengguna tanpa batas jumlah toko secara desain. Super Admin dapat menambah toko, melihat semua toko, serta menetapkan role dan toko kepada pengguna.
 - Super Admin dapat mendaftarkan akun baru; TSH tidak perlu ditetapkan ke toko, sementara Store Leader dan Karyawan wajib memiliki toko. Supabase mengirim email undangan aktivasi.
 - Super Admin dapat mengunduh template akun kosong atau mengimpor daftar akun dari sheet `DAFTAR AKUN`. Password default digunakan sekali dan pengguna wajib menggantinya saat login pertama.
@@ -14,6 +14,7 @@ Aplikasi stock opname per toko dengan React + Vite + Supabase.
 - Input IMEI manual dan dukungan scanner USB.
 - Opname barang non-IMEI dengan input jumlah fisik per material, petugas pencatat, dan selisih terhadap stok sistem.
 - Scan barcode melalui kamera HP dengan izin browser; laptop dapat memakai scanner USB atau input manual.
+- Daftar IMEI menampilkan hasil terscan terlebih dahulu; pilih `Semua` untuk melihat stok yang belum terscan.
 - Hasil scan dibagikan secara realtime antarpengguna pada sesi yang sama.
 - Anti-duplikat atomik di database, termasuk ketika beberapa perangkat scan IMEI yang sama bersamaan.
 - Bunyi serta indikator warna untuk hasil terdaftar, duplikat, dan tidak terdaftar; log scan menampilkan nama karyawan.

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { parseImeiMaster, parseNonImeiMaster } from "../src/lib/stockImport.ts";
+import { normalizeImei, parseImeiMaster, parseNonImeiMaster } from "../src/lib/stockImport.ts";
 
 test("IMEI serial falls back in the configured column priority and skips rows with no reference", () => {
   const parsed = parseImeiMaster([
@@ -14,6 +14,17 @@ test("IMEI serial falls back in the configured column priority and skips rows wi
 
   assert.deepEqual(parsed.items.map(item => item.imei), ["MANUF/12345", "FISIK23456", "SERIAL34567"]);
   assert.equal(parsed.rowsWithoutSerial, 1);
+});
+
+test("leading Excel apostrophes are removed so imported and scanned serials match", () => {
+  const serial = "490154203237518";
+  const parsed = parseImeiMaster([
+    ["ManufSerialNumber", "SN Fisik", "Serial Number"],
+    [`'${serial}`, "", ""]
+  ]);
+
+  assert.equal(parsed.items[0].imei, serial);
+  assert.equal(normalizeImei(`'${serial}`), normalizeImei(serial));
 });
 
 test("non-IMEI materials use Actual Inventory and aggregate duplicate materials", () => {

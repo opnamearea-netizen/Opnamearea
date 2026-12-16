@@ -8,7 +8,7 @@ import {
 } from "lucide-react";
 import { hasSupabaseConfig, isPasswordSetupRedirect, supabase } from "./lib/supabase";
 import { parseAccountTemplate } from "./lib/accountImport";
-import { parseImeiMaster, parseNonImeiMaster, type ImeiImportItem, type NonImeiImportItem } from "./lib/stockImport";
+import { normalizeImei, parseImeiMaster, parseNonImeiMaster, type ImeiImportItem, type NonImeiImportItem } from "./lib/stockImport";
 
 type UserRole = "super_admin" | "tsh" | "store_leader" | "staff";
 type Profile = { id: string; full_name: string | null; email: string | null; role: UserRole; store_id: string | null; must_change_password: boolean };
@@ -28,7 +28,6 @@ type ScanEvent = { id: string; imei: string; result: "found" | "duplicate" | "un
 type OnlineUser = { user_id: string; full_name: string | null; email: string | null; role: UserRole; store_name: string | null; session_name: string | null; last_seen: string; is_doing_opname: boolean };
 type StoreOverview = { store_id: string; store_name: string; session_name: string | null; status: "active" | "closed" | "not_started"; started_at: string | null; ended_at: string | null; total_expected: number; total_found: number; total_missing: number; total_surplus: number };
 
-const normalizeImei = (value: unknown) => String(value ?? "").trim().replace(/[\s-]/g, "").toUpperCase();
 const normalizeSheetName = (value: string) => value.trim().toLowerCase().replace(/[^a-z0-9]/g, "");
 
 function parseCsv(text: string) {
@@ -158,7 +157,7 @@ export default function App() {
   const [sessionName, setSessionName] = useState("");
   const [imei, setImei] = useState("");
   const [duplicates, setDuplicates] = useState(0);
-  const [filter, setFilter] = useState("all");
+  const [filter, setFilter] = useState("found");
   const [scanEventFilter, setScanEventFilter] = useState<"all" | "duplicate">("all");
   const [search, setSearch] = useState("");
   const [history, setHistory] = useState<SessionRow[]>([]);
@@ -1379,6 +1378,7 @@ export default function App() {
 
           <section className="card" id="imei-list">
             <div className="section-head"><h2>4. Daftar IMEI</h2><button className="btn alt" onClick={exportResult} disabled={!stock.length}><Download size={15} /> Hasil CSV</button></div>
+            <p className="hint">Daftar menampilkan IMEI yang berhasil terscan. Pilih Semua untuk melihat stok yang belum terscan.</p>
             <div className="row filter-row">
               <select value={filter} onChange={event => setFilter(event.target.value)}><option value="all">Semua</option><option value="found">Ditemukan</option><option value="missing">Belum ditemukan</option></select>
               <input value={search} onChange={event => setSearch(event.target.value)} placeholder="Cari IMEI / brand / tipe" />
@@ -1387,7 +1387,7 @@ export default function App() {
             <div className="table-wrap"><table><thead><tr><th>IMEI</th><th>Brand</th><th>Tipe</th><th>Status</th></tr></thead>
               <tbody>{filteredStock.map(row => <tr key={row.imei}><td className="mono"><strong>{row.imei}</strong></td><td>{row.brand}</td><td>{row.type}</td>
                 <td><span className={`pill ${row.found ? "ok" : "missing"}`}>{row.found ? <><Check size={12} /> Ditemukan</> : <><XCircle size={12} /> Belum</>}</span></td></tr>)}
-                {!filteredStock.length && <tr><td colSpan={4} className="empty">Tidak ada data.</td></tr>}
+                {!filteredStock.length && <tr><td colSpan={4} className="empty">{filter === "found" ? "Belum ada IMEI berhasil terscan." : "Tidak ada data yang cocok."}</td></tr>}
               </tbody></table></div>
           </section>
         </div>

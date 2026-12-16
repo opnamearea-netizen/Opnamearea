@@ -702,7 +702,8 @@ begin
     raise exception 'Login diperlukan untuk scan.';
   end if;
 
-  v_imei := upper(regexp_replace(trim(coalesce(p_imei, '')), '[[:space:]-]', '', 'g'));
+  v_imei := upper(regexp_replace(trim(coalesce(p_imei, '')), $serial_prefix$^'+$serial_prefix$, '', ''));
+  v_imei := regexp_replace(v_imei, '[[:space:]-]', '', 'g');
   if v_imei !~ '^[A-Za-z0-9/*._]{8,40}$' then
     raise exception 'Format IMEI tidak valid.';
   end if;
@@ -724,7 +725,7 @@ begin
   from public.session_stock_items
   where session_id = v_session.id
     and store_id = v_session.store_id
-    and upper(imei) = v_imei;
+    and upper(regexp_replace(imei, $serial_prefix$^'+$serial_prefix$, '')) = v_imei;
 
   if not found then
     insert into public.scan_events (session_id, store_id, imei, result, method, scanned_by, scanned_by_name)
@@ -848,7 +849,8 @@ select
       select 1 from public.scan_events events
       where events.session_id = latest_closed_session.id
         and events.store_id = stores.id
-        and upper(events.imei) = upper(stock.imei)
+        and upper(regexp_replace(events.imei, $serial_prefix$^'+$serial_prefix$, ''))
+          = upper(regexp_replace(stock.imei, $serial_prefix$^'+$serial_prefix$, ''))
         and events.result = 'found'
     )
   )::integer as total_found,
@@ -858,7 +860,8 @@ select
         select 1 from public.scan_events events
         where events.session_id = latest_closed_session.id
           and events.store_id = stores.id
-          and upper(events.imei) = upper(stock.imei)
+          and upper(regexp_replace(events.imei, $serial_prefix$^'+$serial_prefix$, ''))
+            = upper(regexp_replace(stock.imei, $serial_prefix$^'+$serial_prefix$, ''))
           and events.result = 'found'
       )
     )

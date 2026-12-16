@@ -2,7 +2,8 @@ export type ImeiImportItem = { imei: string; brand: string | null; device_type: 
 export type NonImeiImportItem = { material: string; description: string | null; expected_quantity: number };
 
 const normalizeHeader = (value: unknown) => String(value ?? "").trim().toLowerCase().replace(/[^a-z0-9]/g, "");
-const normalizeImei = (value: unknown) => String(value ?? "").trim().replace(/[\s-]/g, "").toUpperCase();
+export const normalizeImei = (value: unknown) =>
+  String(value ?? "").trim().replace(/[\s-]/g, "").replace(/^'+/, "").toUpperCase();
 
 export function parseImeiMaster(rows: unknown[][]) {
   if (!rows.length) throw new Error("Sheet master data IMEI tidak memiliki header.");
