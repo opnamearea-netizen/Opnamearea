@@ -1419,7 +1419,8 @@ export default function App() {
             <button className="btn primary" disabled={busy || (inviteRole !== "tsh" && !stores.length)}>Kirim undangan</button>
           </form>
           <h3>Impor akun dari Template_Akun.xlsx</h3>
-          <p className="hint">Template berada di perangkat Anda, bukan otomatis tersedia dari website. Unduh template kosong atau pilih file .xlsx lokal dengan sheet DAFTAR AKUN. Password default dipakai sekali dan wajib diganti saat login pertama; simpan sebagai teks jika perlu nol di depan.</p>
+          <p className="hint">Template berada di perangkat Anda, bukan otomatis tersedia dari website. Unduh template kosong atau pilih file .xlsx lokal dengan sheet DAFTAR AKUN. Untuk Store Leader/Karyawan, isi CODE_STORE atau STORE_NAME terdaftar; jika nama toko sama, isi CODE_STORE. Untuk TSH, kosongkan kolom toko. Password default wajib diganti saat login pertama.</p>
+          <p className="hint">Toko terdaftar: {stores.length ? stores.map(store => `${store.id} — ${store.name}`).join("; ") : "belum ada; daftarkan toko terlebih dahulu."}</p>
           <div className="row admin-form">
             <button type="button" className="btn alt" onClick={downloadAccountTemplate} disabled={busy}><Download size={15} /> Unduh template kosong</button>
             <div className="field wide"><label>Pilih file template akun</label><input type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"

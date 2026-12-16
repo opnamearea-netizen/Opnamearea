@@ -33,3 +33,19 @@ test("account template rejects store mismatches and duplicate emails", () => {
     ["Duplicate", "LEADER@example.com", "abcdef", "BDG01", "Bandung", "Store Leader"]
   ], stores), /duplikat/);
 });
+
+test("duplicate store names are resolved by CODE_STORE and require it when ambiguous", () => {
+  const header = ["NAMA", "EMAIL", "PASSWORD DEFAULT", "CODE_STORE", "STORE_NAME", "ROLE"];
+  const stores = [{ id: "BDG01", name: "Central" }, { id: "JKT01", name: "Central" }];
+
+  const [account] = parseAccountTemplate([
+    header,
+    ["Leader", "leader@example.com", "abcdef", "JKT01", "Central", "Store Leader"]
+  ], stores);
+  assert.equal(account.store_id, "JKT01");
+
+  assert.throws(() => parseAccountTemplate([
+    header,
+    ["Leader", "leader@example.com", "abcdef", "", "Central", "Store Leader"]
+  ], stores), /Isi CODE_STORE/);
+});

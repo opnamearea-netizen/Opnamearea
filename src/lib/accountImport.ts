@@ -63,15 +63,23 @@ export function parseAccountTemplate(rows: unknown[][], stores: AccountTemplateS
     if (role !== "tsh") {
       const storeCode = indexes.storeCode >= 0 ? String(row[indexes.storeCode] ?? "").trim().toUpperCase() : "";
       const storeName = indexes.storeName >= 0 ? String(row[indexes.storeName] ?? "").trim() : "";
-      const byCode = storeCode ? stores.find(store => store.id.toUpperCase() === storeCode) : undefined;
-      const byName = storeName
-        ? stores.filter(store => normalizeText(store.name) === normalizeText(storeName))
-        : [];
-      if (byCode && byName.length && byCode.id !== byName[0].id) {
-        throw new Error(`CODE_STORE dan STORE_NAME berbeda pada baris ${rowNumber}.`);
+      let matchedStore: AccountTemplateStore | undefined;
+      if (storeCode) {
+        matchedStore = stores.find(store => store.id.toUpperCase() === storeCode);
+        if (!matchedStore) {
+          throw new Error(`CODE_STORE "${storeCode}" pada baris ${rowNumber} tidak ditemukan.`);
+        }
+        if (storeName && normalizeText(matchedStore.name) !== normalizeText(storeName)) {
+          throw new Error(`CODE_STORE dan STORE_NAME berbeda pada baris ${rowNumber}.`);
+        }
+      } else if (storeName) {
+        const byName = stores.filter(store => normalizeText(store.name) === normalizeText(storeName));
+        if (byName.length > 1) {
+          throw new Error(`STORE_NAME pada baris ${rowNumber} cocok dengan beberapa toko. Isi CODE_STORE untuk menentukan toko.`);
+        }
+        matchedStore = byName[0];
       }
-      const matchedStore = byCode || (byName.length === 1 ? byName[0] : undefined);
-      if (!matchedStore) throw new Error(`Toko pada baris ${rowNumber} tidak ditemukan atau tidak unik.`);
+      if (!matchedStore) throw new Error(`Toko pada baris ${rowNumber} tidak ditemukan. Periksa CODE_STORE atau STORE_NAME.`);
       storeId = matchedStore.id;
     }
 
