@@ -692,7 +692,29 @@ export default function App() {
         body: { accounts }
       });
       if (error) {
-        notify(`Gagal mengimpor akun: ${error.message}`, "bad");
+        let detail = error.message;
+        if (error.context instanceof Response) {
+          try {
+            const responseBody: unknown = await error.context.clone().json();
+            if (typeof responseBody === "object" && responseBody !== null) {
+              if ("error" in responseBody && typeof responseBody.error === "string") {
+                detail = responseBody.error;
+              }
+              if ("failures" in responseBody && Array.isArray(responseBody.failures)) {
+                const failures = responseBody.failures.filter((failure): failure is AccountImportFailure => {
+                  if (typeof failure !== "object" || failure === null) return false;
+                  return "row_number" in failure && typeof failure.row_number === "number"
+                    && "message" in failure && typeof failure.message === "string"
+                    && (!("email" in failure) || typeof failure.email === "string");
+                });
+                setAccountImportFailures(failures);
+              }
+            }
+          } catch (parseError) {
+            console.error("Could not read the account import error response:", parseError);
+          }
+        }
+        notify(`Gagal mengimpor akun: ${detail}`, "bad");
         return;
       }
       const created = Array.isArray(data?.created) ? data.created as Profile[] : [];
