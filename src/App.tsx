@@ -1304,6 +1304,13 @@ export default function App() {
           <p className="session-state">{activeSession
             ? `Sesi aktif: ${activeSession.name} — perangkat lain dapat scan secara realtime.`
             : "Belum ada sesi aktif."}</p>
+          {!activeSession && profile?.role === "store_leader" && (
+            <p className="hint">{!storeId
+              ? "Akun belum terhubung ke toko. Minta Super Admin menetapkan toko."
+              : !stock.length && !nonImeiStock.length
+                ? "Impor atau muat master stok terlebih dahulu. Tombol Mulai sesi akan aktif setelah stok tersedia."
+                : "Klik Mulai sesi untuk mengaktifkan scan kamera dan input IMEI."}</p>
+          )}
         </section>
 
         <div className="stats">
@@ -1332,7 +1339,9 @@ export default function App() {
                 placeholder="Ketik atau scan IMEI" disabled={!activeSession} /></div>
               <button className="btn primary" onClick={() => { recordScan(imei, "Manual / USB"); setImei(""); }} disabled={!activeSession}>Cek IMEI</button>
             </div>
-            <p className="hint">IMEI ganda dan IMEI yang tidak ada dalam daftar stok akan ditandai sebagai selisih.</p>
+            <p className="hint">{activeSession
+              ? "Klik Kamera HP untuk mulai scan. Jika Chrome meminta izin kamera, pilih Izinkan. IMEI ganda dan IMEI yang tidak ada dalam daftar stok akan ditandai sebagai selisih."
+              : "Kamera belum aktif karena belum ada sesi opname. Store Leader perlu memuat stok lalu memulai sesi pada bagian 2; setelah itu tombol Kamera HP dapat digunakan."}</p>
             <div className="table-wrap scan-log"><table><thead><tr><th>Waktu</th><th>IMEI</th><th>Hasil</th><th>Karyawan</th></tr></thead>
               <tbody>{filteredScanEvents.map(event => <tr key={event.id}><td>{new Date(event.scanned_at).toLocaleTimeString("id-ID")}</td><td className="mono">{event.imei}</td>
                 <td><span className={`pill ${event.result === "found" ? "ok" : "missing"}`}>{event.result === "found" ? "Terdaftar" : event.result === "duplicate" ? "Duplikat" : "Tidak terdaftar"}</span></td>
