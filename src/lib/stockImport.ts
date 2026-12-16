@@ -5,6 +5,11 @@ const normalizeHeader = (value: unknown) => String(value ?? "").trim().toLowerCa
 export const normalizeImei = (value: unknown) =>
   String(value ?? "").trim().replace(/[\s-]/g, "").replace(/^'+/, "").toUpperCase();
 
+export const imeiMatchKey = (value: unknown) => {
+  const imei = normalizeImei(value);
+  return /^[0-9]+$/.test(imei) ? imei.replace(/^0+(?=\d)/, "") : imei;
+};
+
 export function parseImeiMaster(rows: unknown[][]) {
   if (!rows.length) throw new Error("Sheet master data IMEI tidak memiliki header.");
   const headers = rows[0].map(normalizeHeader);

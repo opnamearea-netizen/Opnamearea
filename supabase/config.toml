@@ -1,0 +1,2 @@
+[functions.purge-opname-uploads]
+verify_jwt = true

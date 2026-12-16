@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { normalizeImei, parseImeiMaster, parseNonImeiMaster } from "../src/lib/stockImport.ts";
+import { imeiMatchKey, normalizeImei, parseImeiMaster, parseNonImeiMaster } from "../src/lib/stockImport.ts";
 
 test("IMEI serial falls back in the configured column priority and skips rows with no reference", () => {
   const parsed = parseImeiMaster([
@@ -25,6 +25,12 @@ test("leading Excel apostrophes are removed so imported and scanned serials matc
 
   assert.equal(parsed.items[0].imei, serial);
   assert.equal(normalizeImei(`'${serial}`), normalizeImei(serial));
+});
+
+test("numeric IMEI matching ignores leading zeroes without changing alphanumeric serials", () => {
+  assert.equal(imeiMatchKey("000861360084193156"), imeiMatchKey("861360084193156"));
+  assert.equal(imeiMatchKey("0000"), "0");
+  assert.notEqual(imeiMatchKey("000ABC123456"), imeiMatchKey("ABC123456"));
 });
 
 test("non-IMEI materials use Actual Inventory and aggregate duplicate materials", () => {

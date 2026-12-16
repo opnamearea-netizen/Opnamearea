@@ -9,7 +9,7 @@ import {
 import { hasSupabaseConfig, isPasswordSetupRedirect, supabase } from "./lib/supabase";
 import { parseAccountTemplate } from "./lib/accountImport";
 import { buildStockResultAndRecapSheets, excludeDuplicateScanEvents } from "./lib/stockExport";
-import { normalizeImei, parseImeiMaster, parseNonImeiMaster, type ImeiImportItem, type NonImeiImportItem } from "./lib/stockImport";
+import { imeiMatchKey, normalizeImei, parseImeiMaster, parseNonImeiMaster, type ImeiImportItem, type NonImeiImportItem } from "./lib/stockImport";
 
 type UserRole = "super_admin" | "tsh" | "store_leader" | "staff";
 type Profile = { id: string; full_name: string | null; email: string | null; role: UserRole; store_id: string | null; must_change_password: boolean };
@@ -36,6 +36,16 @@ type SessionRow = {
   total_found: number;
   uncounted_non_imei?: number;
   missing_non_imei?: number;
+};
+type UploadedFileRow = {
+  id: string;
+  store_id: string;
+  file_name: string;
+  object_path: string;
+  file_size: number;
+  uploaded_at: string;
+  retention_policy: "manual" | "one_month";
+  expires_at: string | null;
 };
 type ScanEvent = { id: string; imei: string; result: "found" | "duplicate" | "unlisted"; method: string | null; scanned_at: string; scanned_by_name: string | null };
 type OnlineUser = { user_id: string; full_name: string | null; email: string | null; role: UserRole; store_name: string | null; session_name: string | null; last_seen: string; is_doing_opname: boolean };
@@ -165,6 +175,7 @@ export default function App() {
   const [adminSessionHistory, setAdminSessionHistory] = useState<SessionRow[]>([]);
   const [selectedHistoryAccountId, setSelectedHistoryAccountId] = useState<string | null>(null);
   const [selectedAccountSessions, setSelectedAccountSessions] = useState<SessionRow[]>([]);
+  const [selectedAccountUploads, setSelectedAccountUploads] = useState<UploadedFileRow[]>([]);
   const [accountHistoryLoading, setAccountHistoryLoading] = useState(false);
   const [scanEvents, setScanEvents] = useState<ScanEvent[]>([]);
   const [onlineUsers, setOnlineUsers] = useState<OnlineUser[]>([]);
@@ -316,7 +327,28 @@ export default function App() {
     const { data, error } = await supabase.from("opname_sessions")
       .select("*").order("started_at", { ascending: false }).limit(1000);
     if (error) { notify(`Gagal memuat riwayat sesi seluruh toko: ${error.message}`, "bad"); return; }
-    setAdminSessionHistory((data ?? []) as SessionRow[]);
+    const sessions = (data ?? []) as SessionRow[];
+    if (!sessions.length) {
+      setAdminSessionHistory([]);
+      return;
+    }
+    const { data: nonImeiItems, error: nonImeiError } = await supabase
+      .from("session_non_imei_stock_items")
+      .select("session_id,expected_quantity,counted_quantity")
+      .in("session_id", sessions.map(row => row.id));
+    if (nonImeiError) { notify(`Gagal memuat kelengkapan riwayat sesi: ${nonImeiError.message}`, "bad"); return; }
+    const nonImeiSummary = new Map<string, { uncounted: number; missing: number }>();
+    for (const item of nonImeiItems ?? []) {
+      const summary = nonImeiSummary.get(item.session_id) ?? { uncounted: 0, missing: 0 };
+      if (item.counted_quantity === null) summary.uncounted += 1;
+      else summary.missing += Math.max(Number(item.expected_quantity) - Number(item.counted_quantity), 0);
+      nonImeiSummary.set(item.session_id, summary);
+    }
+    setAdminSessionHistory(sessions.map(row => ({
+      ...row,
+      uncounted_non_imei: nonImeiSummary.get(row.id)?.uncounted ?? 0,
+      missing_non_imei: nonImeiSummary.get(row.id)?.missing ?? 0
+    })));
   };
 
   async function showAccountHistory(accountId: string) {
@@ -325,6 +357,7 @@ export default function App() {
       accountHistoryRequest.current += 1;
       setSelectedHistoryAccountId(null);
       setSelectedAccountSessions([]);
+      setSelectedAccountUploads([]);
       setAccountHistoryLoading(false);
       return;
     }
@@ -332,19 +365,23 @@ export default function App() {
     const requestId = ++accountHistoryRequest.current;
     setSelectedHistoryAccountId(accountId);
     setSelectedAccountSessions([]);
+    setSelectedAccountUploads([]);
     setAccountHistoryLoading(true);
-    const [createdSessions, scanEventsForAccount, nonImeiCountsForAccount] = await Promise.all([
+    const [createdSessions, scanEventsForAccount, nonImeiCountsForAccount, uploadedFiles] = await Promise.all([
       supabase.from("opname_sessions").select("id").eq("created_by", accountId),
       supabase.from("scan_events").select("session_id").eq("scanned_by", accountId),
-      supabase.from("session_non_imei_stock_items").select("session_id").eq("counted_by", accountId)
+      supabase.from("session_non_imei_stock_items").select("session_id").eq("counted_by", accountId),
+      supabase.from("opname_uploads").select("id,store_id,file_name,object_path,file_size,uploaded_at,retention_policy,expires_at")
+        .eq("uploaded_by", accountId).order("uploaded_at", { ascending: false }).limit(1000)
     ]);
     if (accountHistoryRequest.current !== requestId) return;
-    const queryError = createdSessions.error || scanEventsForAccount.error || nonImeiCountsForAccount.error;
+    const queryError = createdSessions.error || scanEventsForAccount.error || nonImeiCountsForAccount.error || uploadedFiles.error;
     if (queryError) {
       setAccountHistoryLoading(false);
       notify(`Gagal memuat riwayat akun: ${queryError.message}`, "bad");
       return;
     }
+    setSelectedAccountUploads((uploadedFiles.data ?? []) as UploadedFileRow[]);
 
     const sessionIds = new Set<string>();
     createdSessions.data?.forEach(row => sessionIds.add(row.id));
@@ -367,6 +404,51 @@ export default function App() {
     window.requestAnimationFrame(() => {
       document.getElementById("account-session-history")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
     });
+  }
+
+  async function deleteUploadedFile(file: UploadedFileRow) {
+    if (!supabase || profile?.role !== "super_admin") return;
+    if (!window.confirm(`Hapus file "${file.file_name}" dari arsip Supabase?`)) return;
+
+    setBusy(true);
+    const { error: storageError } = await supabase.storage.from("opname-uploads").remove([file.object_path]);
+    if (storageError) {
+      setBusy(false);
+      notify(`Gagal menghapus file dari penyimpanan: ${storageError.message}`, "bad");
+      return;
+    }
+
+    const { error: metadataError } = await supabase.from("opname_uploads").delete().eq("id", file.id);
+    setBusy(false);
+    if (metadataError) {
+      notify(`File sudah dihapus dari penyimpanan, tetapi catatan arsip gagal dihapus: ${metadataError.message}`, "bad");
+      return;
+    }
+    setSelectedAccountUploads(current => current.filter(item => item.id !== file.id));
+    notify(`File "${file.file_name}" berhasil dihapus.`, "good");
+  }
+
+  async function setUploadedFileRetention(file: UploadedFileRow, policy: "manual" | "one_month") {
+    if (!supabase || profile?.role !== "super_admin" || policy === file.retention_policy) return;
+    setBusy(true);
+    const { data, error } = await supabase.rpc("set_opname_upload_retention", {
+      p_upload_id: file.id,
+      p_retention_policy: policy
+    });
+    setBusy(false);
+    if (error) {
+      notify(`Gagal mengubah masa simpan file: ${error.message}`, "bad");
+      return;
+    }
+    if (!data) {
+      notify("Pengaturan retensi tersimpan tetapi tidak dikembalikan database.", "bad");
+      return;
+    }
+    const updated = data as Pick<UploadedFileRow, "id" | "retention_policy" | "expires_at">;
+    setSelectedAccountUploads(rows => rows.map(item => item.id === updated.id ? { ...item, ...updated } : item));
+    notify(policy === "manual"
+      ? `File "${file.file_name}" akan disimpan sampai dihapus manual.`
+      : `File "${file.file_name}" dijadwalkan terhapus satu bulan setelah tanggal unggah.`, "good");
   }
 
   useEffect(() => {
@@ -433,10 +515,19 @@ export default function App() {
     setScanEvents(events => [event, ...events].slice(0, 30));
     if (event.result === "duplicate") setDuplicates(value => value + 1);
     if (event.result === "found") {
-      const code = normalizeImei(event.imei);
-      setStock(rows => rows.map(row => row.imei === code
-        ? { ...row, found: true, method: event.method || "Realtime", time: event.scanned_at }
-        : row));
+      setStock(rows => {
+        const exactImei = normalizeImei(event.imei);
+        let matches = rows.filter(row => row.imei === exactImei);
+        if (!matches.length) {
+          const matchKey = imeiMatchKey(event.imei);
+          matches = rows.filter(row => imeiMatchKey(row.imei) === matchKey);
+        }
+        if (matches.length !== 1) return rows;
+        const matchedImei = matches[0].imei;
+        return rows.map(row => row.imei === matchedImei
+          ? { ...row, found: true, method: event.method || "Realtime", time: event.scanned_at }
+          : row);
+      });
     }
   }, []);
 
@@ -606,7 +697,10 @@ export default function App() {
   const filteredStock = useMemo(() => stock.filter(row => {
     const matchesFilter = filter === "all" || (filter === "found" && row.found) || (filter === "missing" && !row.found);
     const query = search.trim().toLowerCase();
-    const matchesSearch = !query || [row.imei, row.brand, row.type].join(" ").toLowerCase().includes(query);
+    const numericQuery = imeiMatchKey(query);
+    const matchesSearch = !query || [row.imei, row.brand, row.type].join(" ").toLowerCase().includes(query)
+      || (/^[0-9]+$/.test(numericQuery) && /^[0-9]+$/.test(imeiMatchKey(row.imei))
+        && imeiMatchKey(row.imei).includes(numericQuery));
     return matchesFilter && matchesSearch;
   }), [stock, filter, search]);
   const filteredScanEvents = useMemo(() => scanEventFilter === "duplicate"
@@ -714,7 +808,7 @@ export default function App() {
   }
 
   async function importStockFile(file: File) {
-    if (!storeId || profile?.role !== "store_leader") {
+    if (!supabase || !session?.user.id || !storeId || profile?.role !== "store_leader") {
       notify("Hanya Store Leader yang dapat mengimpor stok.", "bad");
       return;
     }
@@ -764,17 +858,47 @@ export default function App() {
       notify("Tidak ada data IMEI atau barang non-IMEI yang dapat diimpor.", "bad");
       return;
     }
+
+    const fileExtension = file.name.toLowerCase().endsWith(".csv") ? "csv" : "xlsx";
+    const objectPath = `${storeId}/${session.user.id}/${crypto.randomUUID()}.${fileExtension}`;
     setBusy(true);
+    const { error: uploadError } = await supabase.storage.from("opname-uploads").upload(objectPath, file, {
+      contentType: file.type || (fileExtension === "csv" ? "text/csv" : "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    });
+    if (uploadError) {
+      setBusy(false);
+      notify(`File stok tidak diimpor karena gagal disimpan ke arsip: ${uploadError.message}`, "bad");
+      return;
+    }
+
+    const { error: recordError } = await supabase.from("opname_uploads").insert({
+      store_id: storeId,
+      uploaded_by: session.user.id,
+      file_name: file.name,
+      file_extension: fileExtension,
+      object_path: objectPath,
+      file_size: file.size
+    });
+    if (recordError) {
+      const { error: cleanupError } = await supabase.storage.from("opname-uploads").remove([objectPath]);
+      setBusy(false);
+      notify(
+        `File stok tidak diimpor karena catatan arsip gagal disimpan: ${recordError.message}${cleanupError ? ` File di penyimpanan juga gagal dibersihkan: ${cleanupError.message}` : ""}`,
+        "bad"
+      );
+      return;
+    }
+
     const { error } = await supabase!.rpc("import_opname_stock", {
       p_store_id: storeId,
       p_imei_items: imeiItems,
       p_non_imei_items: nonImeiItems
     });
     setBusy(false);
-    if (error) { notify(`Gagal mengimpor stok: ${error.message}`, "bad"); return; }
+    if (error) { notify(`File asli tersimpan di arsip akun, tetapi stok gagal diimpor: ${error.message}`, "bad"); return; }
     await loadStock(storeId);
     await loadNonImeiStock(storeId);
-    notify(`${imeiItems.length} IMEI dan ${nonImeiItems.length} barang non-IMEI berhasil dimuat.${rowsWithoutSerial ? ` ${rowsWithoutSerial} baris tanpa serial/IMEI dilewati karena dianggap tidak ada stok.` : ""}`, "good");
+    notify(`${imeiItems.length} IMEI dan ${nonImeiItems.length} barang non-IMEI berhasil dimuat. Data stok aktif diganti dengan file terbaru; sesi lama tetap tersimpan.${rowsWithoutSerial ? ` ${rowsWithoutSerial} baris tanpa serial/IMEI dilewati karena dianggap tidak ada stok.` : ""}`, "good");
   }
 
   async function importAccountsFile(file: File) {
@@ -923,13 +1047,26 @@ export default function App() {
     const code = normalizeImei(raw);
     if (!activeSession) { notify("Mulai sesi opname terlebih dahulu.", "bad"); return; }
     if (!/^[0-9A-Z\/.*_]{8,40}$/.test(code)) { notify("Format IMEI/serial tidak valid.", "bad"); return; }
+    notify(`Kode ${code} terbaca, memeriksa stok...`, "neutral");
     const { data, error } = await supabase!.rpc("record_imei_scan", {
       p_session_id: activeSession.id,
       p_imei: code,
       p_method: method
     });
     if (error) { notify(`Gagal menyimpan scan: ${error.message}`, "bad"); return; }
-    const result = data as { result: ScanEvent["result"]; event_id: string; imei: string; scanned_at: string; scanned_by_name: string | null };
+    const result = data as { result: ScanEvent["result"] | "ambiguous"; event_id?: string | null; imei: string; scanned_at?: string | null; scanned_by_name?: string | null };
+    if (result.result === "ambiguous") {
+      notify(`IMEI ${code} cocok dengan lebih dari satu nomor stok. Periksa file master data; scan tidak dicatat.`, "bad");
+      return;
+    }
+    if (result.result === "unlisted") {
+      notify(`IMEI ${code} tidak ada di data stok.`, "bad");
+      return;
+    }
+    if (!result.event_id || !result.scanned_at) {
+      notify("Database tidak mengembalikan detail hasil scan.", "bad");
+      return;
+    }
     playScanSound(result.result, result.event_id);
     applyScanEvent({
       id: result.event_id,
@@ -937,11 +1074,10 @@ export default function App() {
       result: result.result,
       method,
       scanned_at: result.scanned_at,
-      scanned_by_name: result.scanned_by_name
+      scanned_by_name: result.scanned_by_name ?? null
     });
     if (result.result === "found") notify(`IMEI ${code} berhasil dihitung.`, "good");
-    else if (result.result === "duplicate") notify(`IMEI ${code} sudah pernah dihitung dalam sesi ini.`, "bad");
-    else notify(`IMEI ${code} tidak terdaftar dalam stok toko.`, "bad");
+    else notify(`IMEI ${code} sudah pernah dihitung dalam sesi ini.`, "bad");
   }
 
   async function saveNonImeiCount(material: string) {
@@ -1008,7 +1144,7 @@ export default function App() {
       scannerRef.current = scanner;
       await scanner.start(
         { facingMode: "environment" },
-        { fps: 20, qrbox: { width: 280, height: 170 }, disableFlip: true },
+        { fps: 25, disableFlip: true },
         decoded => {
           const code = normalizeImei(decoded);
           const now = Date.now();
@@ -1022,7 +1158,7 @@ export default function App() {
         },
         () => {}
       );
-      notify("Kamera aktif. Arahkan barcode IMEI ke bingkai.", "neutral");
+      notify("Kamera aktif. Barcode dan QR dapat dibaca di seluruh area kamera; tidak harus di tengah.", "neutral");
     } catch (error) {
       const detail = error instanceof Error ? ` ${error.message}` : "";
       notify(`Kamera gagal dibuka. Izinkan akses kamera dan gunakan HTTPS.${detail}`, "bad");
@@ -1411,17 +1547,29 @@ export default function App() {
 
         {profile?.role === "super_admin" && <section className="card">
           <div className="section-head"><div><h2>Riwayat SO semua toko</h2>
-            <p className="hint">Data sesi dimulai otomatis dihapus setelah 1 bulan. File Excel yang sudah diunduh tersimpan di perangkat pengguna dan tidak dapat dihapus dari sini.</p></div>
+            <p className="hint">Data sesi dimulai otomatis dihapus setelah 1 bulan. Di panel nama akun, Super Admin dapat menghapus file sumber manual atau memilih penghapusan otomatis satu bulan sejak unggah.</p></div>
             <button className="btn alt" onClick={loadAdminSessionHistory}>Perbarui</button></div>
           <div className="table-wrap"><table><thead><tr><th>Tanggal mulai</th><th>Toko</th><th>Sesi</th><th>Status</th><th>Stok IMEI</th><th>Dibuat oleh</th><th>Aksi</th></tr></thead>
             <tbody>{adminSessionHistory.map(row => <tr key={row.id}>
               <td>{new Date(row.started_at).toLocaleString("id-ID")}</td>
               <td>{stores.find(store => store.id === row.store_id)?.name || row.store_id}</td>
               <td>{row.name}</td>
-              <td><span className={`pill ${row.status === "closed" ? "ok" : "missing"}`}>{row.status === "closed" ? "Riwayat" : "Aktif"}</span></td>
+              <td><span className={`pill ${row.status === "active" ? "missing" : (
+                row.total_expected <= row.total_found
+                  && (row.uncounted_non_imei ?? 0) === 0
+                  && (row.missing_non_imei ?? 0) === 0 ? "ok" : "missing"
+              )}`}>{row.status === "active" ? "Aktif" : (
+                row.total_expected <= row.total_found
+                  && (row.uncounted_non_imei ?? 0) === 0
+                  && (row.missing_non_imei ?? 0) === 0 ? "Selesai 100%" : "Belum lengkap"
+              )}</span></td>
               <td>{row.status === "active"
                 ? "Progress tersedia setelah sesi ditutup"
-                : `${Math.max(row.total_expected - row.total_found, 0)} belum ditemukan (${row.total_found}/${row.total_expected})`}</td>
+                : row.total_expected <= row.total_found
+                  && (row.uncounted_non_imei ?? 0) === 0
+                  && (row.missing_non_imei ?? 0) === 0
+                  ? `Lengkap (${row.total_found}/${row.total_expected})`
+                  : `${Math.max(row.total_expected - row.total_found, 0)} belum ditemukan (${row.total_found}/${row.total_expected})`}</td>
               <td>{profiles.find(account => account.id === row.created_by)?.full_name
                 || profiles.find(account => account.id === row.created_by)?.email
                 || row.created_by}</td>
@@ -1451,12 +1599,16 @@ export default function App() {
               {!storeId && <option value="">Pilih toko yang ditetapkan</option>}
               {stores.map(store => <option key={store.id} value={store.id}>{store.name}</option>)}
             </select></div>
-            {profile?.role === "store_leader" && <div className="field wide"><label>Upload CSV / Excel <span>(Template opname atau CSV IMEI)</span></label><input type="file" accept=".csv,.xlsx,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" onChange={event => event.target.files?.[0] && importStockFile(event.target.files[0])} disabled={!!activeSession || busy || !storeId} /></div>}
+            {profile?.role === "store_leader" && <div className="field wide"><label>Upload CSV / Excel <span>(Template opname atau CSV IMEI)</span></label><input type="file" accept=".csv,.xlsx,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" onChange={event => {
+              const file = event.target.files?.[0];
+              if (file) void importStockFile(file);
+              event.currentTarget.value = "";
+            }} disabled={!!activeSession || busy || !storeId} /></div>}
           </div>
           <p className="hint">
             {profile?.role === "staff"
               ? "Karyawan dapat melakukan scan dan melihat riwayat sesi pada toko yang ditetapkan."
-              : "Template Excel membaca serial dengan prioritas ManufSerialNumber, SN Fisik, lalu Serial Number. Barang non-IMEI memakai Actual Inventory sebagai stok sistem."}
+              : "Unggah data baru setelah sesi aktif ditutup. Stok aktif mengikuti file terbaru; arsip unggahan dan snapshot sesi lama tetap tersimpan, sehingga sesi yang belum lengkap dapat dilanjutkan dari riwayat. Template Excel membaca serial dengan prioritas ManufSerialNumber, SN Fisik, lalu Serial Number."}
           </p>
           {!storeId && <p className="status bad">Akun belum ditetapkan ke toko. Minta Super Admin memilihkan toko untuk profil Anda.</p>}
         </section>
@@ -1514,7 +1666,7 @@ export default function App() {
               <button className="btn primary" onClick={() => { recordScan(imei, "Manual / USB"); setImei(""); }} disabled={!activeSession}>Cek IMEI</button>
             </div>
             <p className="hint">{activeSession
-              ? "Klik Kamera HP untuk mulai scan. Jika Chrome meminta izin kamera, pilih Izinkan. IMEI ganda dan IMEI yang tidak ada dalam daftar stok akan ditandai sebagai selisih."
+              ? "Klik Kamera HP untuk mulai scan. Barcode dan QR dibaca di seluruh area kamera, tidak harus di tengah. Kode yang tidak ada di stok hanya menampilkan notifikasi dan tidak masuk riwayat."
               : "Kamera belum aktif karena belum ada sesi opname. Store Leader perlu memuat stok lalu memulai sesi pada bagian 2; setelah itu tombol Kamera HP dapat digunakan."}</p>
             <div className="table-wrap scan-log"><table><thead><tr><th>Waktu</th><th>IMEI</th><th>Hasil</th><th>Karyawan</th></tr></thead>
               <tbody>{filteredScanEvents.map(event => <tr key={event.id}><td>{new Date(event.scanned_at).toLocaleTimeString("id-ID")}</td><td className="mono">{event.imei}</td>
@@ -1581,9 +1733,15 @@ export default function App() {
                 : Math.max(row.total_expected - row.total_found, 0);
               const canResume = row.status === "closed"
                 && (missingImei > 0 || (row.uncounted_non_imei ?? 0) > 0 || (row.missing_non_imei ?? 0) > 0);
+              const isComplete = row.status === "closed"
+                && missingImei === 0
+                && (row.uncounted_non_imei ?? 0) === 0
+                && (row.missing_non_imei ?? 0) === 0;
               return <tr key={row.id}>
                 <td>{new Date(row.started_at).toLocaleString("id-ID")}</td><td>{row.name}</td>
-                <td>{row.status === "active" ? "Sedang berjalan" : "Riwayat"}</td>
+                <td><span className={`pill ${isComplete ? "ok" : row.status === "closed" ? "missing" : ""}`}>
+                  {row.status === "active" ? "Sedang berjalan" : isComplete ? "Selesai 100%" : "Belum lengkap"}
+                </span></td>
                 <td>{`IMEI belum ditemukan: ${missingImei}; barang non-IMEI belum dihitung: ${row.uncounted_non_imei ?? 0}; kekurangan non-IMEI: ${row.missing_non_imei ?? 0}`}</td>
                 <td>{row.ended_at ? new Date(row.ended_at).toLocaleString("id-ID") : "-"}</td>
                 <td>{canResume && profile?.role === "store_leader"
@@ -1678,6 +1836,27 @@ export default function App() {
               <p className="hint">Menampilkan sesi yang dibuat akun ini atau yang memiliki aktivitas scan/hitungan darinya.</p></div>
               <button type="button" className="btn alt" onClick={() => void showAccountHistory(selectedHistoryAccountId)}>Tutup</button></div>
             {accountHistoryLoading ? <p className="hint">Memuat riwayat SO akun...</p> : <>
+              <h4>File sumber yang diunggah</h4>
+              <p className="hint">Pilih retensi untuk setiap file. Penghapusan otomatis dihitung satu bulan sejak waktu unggah.</p>
+              <div className="table-wrap"><table><thead><tr><th>Nama file</th><th>Toko</th><th>Ukuran</th><th>Waktu unggah</th><th>Retensi</th><th>Aksi</th></tr></thead>
+                <tbody>{selectedAccountUploads.map(file => <tr key={file.id}>
+                  <td>{file.file_name}</td>
+                  <td>{stores.find(store => store.id === file.store_id)?.name || file.store_id}</td>
+                  <td>{file.file_size.toLocaleString("id-ID")} byte</td>
+                  <td>{new Date(file.uploaded_at).toLocaleString("id-ID")}</td>
+                  <td><select value={file.retention_policy} onChange={event => {
+                    const value = event.target.value;
+                    if (value === "manual" || value === "one_month") void setUploadedFileRetention(file, value);
+                  }} disabled={busy}>
+                    <option value="manual">Hapus manual oleh Admin</option>
+                    <option value="one_month">Hapus 1 bulan setelah unggah</option>
+                  </select>
+                    {file.expires_at && <small className="sub-cell">Dihapus setelah {new Date(file.expires_at).toLocaleString("id-ID")}</small>}
+                  </td>
+                  <td><button className="btn danger" onClick={() => void deleteUploadedFile(file)} disabled={busy}>Hapus file</button></td>
+                </tr>)}
+                  {!selectedAccountUploads.length && <tr><td colSpan={6} className="empty">Akun ini belum mengunggah file.</td></tr>}
+                </tbody></table></div>
               <p className="hint">Menghapus sesi akan menghapus seluruh data dan riwayat scan sesi tersebut, termasuk aktivitas pengguna lain.</p>
               <div className="table-wrap"><table><thead><tr><th>Tanggal mulai</th><th>Toko</th><th>Nama sesi</th><th>Status</th><th>IMEI belum ditemukan</th><th>Aksi</th></tr></thead>
                 <tbody>{selectedAccountSessions.map(row => <tr key={row.id}>
