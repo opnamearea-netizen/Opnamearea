@@ -3,33 +3,52 @@
 Aplikasi stock opname per toko dengan React + Vite + Supabase.
 
 ## Fitur yang sudah ada
-- Login email/password Supabase (akun dibuat lewat Supabase Authentication).
-- Import daftar stok IMEI melalui CSV.
-- Pemilihan toko berdasarkan profil pengguna.
-- Sesi opname aktif, penyimpanan hasil, dan riwayat sesi.
+- Login Supabase dengan role Super Admin, TSH, Store Leader, dan Karyawan.
+- Profil karyawan baru dibuat otomatis; Super Admin menetapkan toko dan hak akses sebelum mereka dapat beroperasi.
+- Import stok IMEI dari CSV atau template Excel: serial dipilih berurutan dari `ManufSerialNumber`, `SN Fisik`, lalu `Serial Number`; baris tanpa ketiganya dilewati. Data barang non-IMEI dibaca dari sheet `master data non imei` dengan `Actual Inventory` sebagai jumlah stok sistem.
+- Banyak toko dan pengguna tanpa batas jumlah toko secara desain. Super Admin dapat menambah toko, melihat semua toko, serta menetapkan role dan toko kepada pengguna.
+- Super Admin dapat mendaftarkan akun baru; TSH tidak perlu ditetapkan ke toko, sementara Store Leader dan Karyawan wajib memiliki toko. Supabase mengirim email undangan aktivasi.
+- Super Admin dapat mengimpor daftar akun dari sheet `DAFTAR AKUN` di `Template_Akun.xlsx`. Password default digunakan sekali dan pengguna wajib menggantinya saat login pertama.
+- Pengguna dapat mengganti password sendiri setelah memverifikasi password saat ini; lupa password mengirim tautan pemulihan ke email akun.
+- Sesi opname aktif yang dapat diikuti dari beberapa perangkat.
 - Input IMEI manual dan dukungan scanner USB.
-- Scan barcode melalui kamera HP dengan izin browser.
-- Deteksi IMEI ditemukan, belum ditemukan, tidak terdaftar, dan duplikat.
-- Rekap brand/tipe serta filter dan pencarian daftar IMEI.
-- Export hasil opname dan rekap ke CSV.
-- Penyimpanan stok, sesi, dan audit event scan ke Supabase.
+- Opname barang non-IMEI dengan input jumlah fisik per material, petugas pencatat, dan selisih terhadap stok sistem.
+- Scan barcode melalui kamera HP dengan izin browser; laptop dapat memakai scanner USB atau input manual.
+- Hasil scan dibagikan secara realtime antarpengguna pada sesi yang sama.
+- Anti-duplikat atomik di database, termasuk ketika beberapa perangkat scan IMEI yang sama bersamaan.
+- Bunyi serta indikator warna untuk hasil terdaftar, duplikat, dan tidak terdaftar; log scan menampilkan nama karyawan.
+- Rekonsiliasi stok sistem dengan hasil fisik, riwayat sesi, dan rekap status SO toko.
+- Export hasil opname ke workbook Excel tiga sheet: `Master Data` (bagian IMEI dan non-IMEI), `Hasil SO`, dan `Berita Acara`.
+- Penyimpanan terpusat di Supabase dengan RLS berdasarkan role dan toko.
 
 ## Penyiapan database Supabase
 Project Supabase yang digunakan: `dlignzoahzlpudncotex`.
 
-1. Buka SQL Editor pada project tersebut dan jalankan `supabase/schema.sql`.
+1. Buka SQL Editor pada project tersebut dan jalankan seluruh `supabase/schema.sql`. Script ini memperbarui database yang sudah ada dan dapat dijalankan ulang.
 2. Salin `.env.example` menjadi `.env`.
 3. Ambil anon/publishable key dari Project Settings → API Keys, lalu isi `VITE_SUPABASE_ANON_KEY`.
 4. Jangan gunakan `service_role` key di aplikasi browser.
-5. Buat akun melalui Supabase Authentication, lalu buat baris `profiles` dan pastikan `store_id` sudah ada di tabel `stores`. Contoh SQL tersedia di bagian akhir `supabase/schema.sql`.
+5. Akun dapat mendaftar dari halaman login. Akun baru otomatis ber-role `staff` tanpa toko. Super Admin memilihkan toko dan role pada bagian Pengelolaan toko dan pengguna. Script migrasi menetapkan `opnamearea@gmail.com` sebagai `super_admin`.
+6. Deploy Supabase Edge Function untuk undangan dan impor akun:
+
+   ```bash
+   supabase login
+   supabase functions deploy admin-create-user --project-ref dlignzoahzlpudncotex
+   ```
+
+   Function memeriksa JWT dan role Super Admin di server; `SUPABASE_SERVICE_ROLE_KEY` hanya digunakan di lingkungan Edge Function, tidak pernah dimasukkan ke aplikasi web. Pastikan URL situs tercantum di Supabase Authentication → URL Configuration sebagai Site URL dan Redirect URL untuk aktivasi maupun pemulihan password. Untuk domain tambahan, atur secret `APP_ALLOWED_ORIGINS` sebagai daftar origin dipisahkan koma dan `APP_SITE_URL` sebagai alamat tujuan aktivasi.
 
 File `.env` tidak boleh dimasukkan ke Git. Deploy juga memerlukan `VITE_SUPABASE_URL` dan `VITE_SUPABASE_ANON_KEY` sebagai environment variables.
 
-## Keterbatasan saat ini
-- Profil pengguna dan pembuatan toko masih diprovisikan administrator melalui Supabase.
-- Impor CSV membutuhkan role admin atau manager sesuai kebijakan RLS.
-- Riwayat mencatat sesi dan event scan; fitur laporan lintas toko dan approval belum tersedia.
-- Uji RLS antar-user/toko sebelum memakai data operasional.
+## Hak akses
+- **Super Admin (`opnamearea@gmail.com`):** memantau akun online dan sesi aktif, mendaftarkan akun, mengelola role, dan menambah toko. Dashboard operasional opname tidak ditampilkan.
+- **TSH:** melihat status opname, stok sistem, hasil fisik, dan selisih untuk seluruh toko melalui ringkasan database.
+- **Store Leader:** mengelola stok sistem toko, memulai/menutup sesi, scan, melihat riwayat, dan mengunduh hasil serta berita acara.
+- **Karyawan:** scan dan melihat progres/riwayat sesi pada toko yang ditetapkan.
+- Akun yang baru mendaftar belum bisa menggunakan data toko sampai Super Admin menetapkan tokonya.
+- Pendaftaran akun oleh Super Admin mengirim undangan aktivasi email untuk role TSH, Store Leader, atau Karyawan.
+- Saat mengimpor template akun, kolom wajib adalah `NAMA`, `EMAIL`, `PASSWORD DEFAULT`, dan `ROLE`. Role yang diterima: TSH, Store Leader, dan Karyawan/Staff. Store Leader dan Karyawan harus cocok dengan `CODE_STORE` atau `STORE_NAME` pada toko yang sudah dibuat. Password default minimal 6 karakter; simpan sebagai teks jika perlu mempertahankan nol di depan.
+- Untuk `.xlsx`, isi kolom IMEI sebagai teks agar Excel tidak membulatkan digit IMEI yang panjang.
 
 ## 1. Persiapan Supabase Free
 Ikuti instruksi pada bagian **Penyiapan database Supabase** di atas.
@@ -65,6 +84,7 @@ GitHub Free, Cloudflare Pages Free, Supabase Free, dan VS Code dapat digunakan t
 
 ## Keamanan dan batasan data
 - Database menerapkan unique constraint `(store_id, imei)` sehingga IMEI yang sama tidak dapat disimpan dua kali pada toko yang sama.
-- Contoh RLS membatasi akses berdasarkan `profiles.store_id`, tetapi provisioning user dan kebijakan role perlu disempurnakan sebelum produksi.
-- Untuk pemakaian lintas toko, jangan mengandalkan kolom `store_id` yang diketik bebas di UI sebagai otorisasi; server/database tetap menjadi sumber otorisasi.
+- Hanya satu hasil `found` untuk kombinasi sesi dan IMEI yang diterima; keputusan dibuat dalam fungsi database agar aman saat scan bersamaan.
+- RLS membatasi Store Leader/Karyawan ke toko penugasannya; TSH hanya menerima ringkasan lintas toko melalui RPC, dan Super Admin dapat memantau presence.
+- Database menjadi sumber otorisasi. Jangan menaruh service-role key di aplikasi browser.
 - Lakukan uji akses antar-user dan antar-toko sebelum memasukkan data operasional.

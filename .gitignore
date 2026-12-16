@@ -4,3 +4,9 @@ dist/
 !.env.example
 .DS_Store
 *.tsbuildinfo
+
+# Local spreadsheets can contain credentials and operational inventory data.
+Template_Akun.xlsx
+template_opname.xlsx
+~$Template_Akun.xlsx
+~$template_opname.xlsx

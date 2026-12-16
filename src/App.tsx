@@ -1,17 +1,35 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { Session as AuthSession } from "@supabase/supabase-js";
+import { strToU8, zipSync } from "fflate";
 import { Html5Qrcode } from "html5-qrcode";
 import {
-  Camera, Check, Download, LogOut, PackageSearch, ScanLine,
+  Camera, Check, Download, KeyRound, LogOut, PackageSearch, ScanLine,
   Store, Upload, UserRound, XCircle
 } from "lucide-react";
-import { hasSupabaseConfig, supabase } from "./lib/supabase";
+import { hasSupabaseConfig, isPasswordSetupRedirect, supabase } from "./lib/supabase";
+import { parseAccountTemplate } from "./lib/accountImport";
+import { parseImeiMaster, parseNonImeiMaster, type ImeiImportItem, type NonImeiImportItem } from "./lib/stockImport";
 
-type Profile = { id: string; full_name: string | null; role: "admin" | "manager" | "staff"; store_id: string | null };
+type UserRole = "super_admin" | "tsh" | "store_leader" | "staff";
+type Profile = { id: string; full_name: string | null; email: string | null; role: UserRole; store_id: string | null; must_change_password: boolean };
+type AccountImportFailure = { row_number: number; email?: string; message: string };
 type StoreRow = { id: string; name: string };
 type StockRow = { imei: string; brand: string; type: string; found: boolean; method: string; time: string };
-type SessionRow = { id: string; name: string; store_id: string; started_at: string; ended_at: string | null; status: "active" | "closed" };
+type NonImeiStockRow = {
+  material: string;
+  description: string;
+  expected_quantity: number;
+  counted_quantity: number | null;
+  counted_by_name: string | null;
+  counted_at: string | null;
+};
+type SessionRow = { id: string; name: string; store_id: string; created_by: string; started_at: string; ended_at: string | null; status: "active" | "closed" };
+type ScanEvent = { id: string; imei: string; result: "found" | "duplicate" | "unlisted"; method: string | null; scanned_at: string; scanned_by_name: string | null };
+type OnlineUser = { user_id: string; full_name: string | null; email: string | null; role: UserRole; store_name: string | null; session_name: string | null; last_seen: string; is_doing_opname: boolean };
+type StoreOverview = { store_id: string; store_name: string; session_name: string | null; status: "active" | "closed" | "not_started"; started_at: string | null; ended_at: string | null; total_expected: number; total_found: number; total_missing: number; total_surplus: number };
 
-const normalizeImei = (value: unknown) => String(value ?? "").trim().replace(/[\s-]/g, "");
+const normalizeImei = (value: unknown) => String(value ?? "").trim().replace(/[\s-]/g, "").toUpperCase();
+const normalizeSheetName = (value: string) => value.trim().toLowerCase().replace(/[^a-z0-9]/g, "");
 
 function parseCsv(text: string) {
   const rows: string[][] = [];
@@ -49,23 +67,112 @@ function exportCsv(filename: string, rows: Array<Record<string, string | number>
   URL.revokeObjectURL(url);
 }
 
+function escapeXml(value: string) {
+  return value.replace(/[<>&"']/g, character => ({
+    "<": "&lt;", ">": "&gt;", "&": "&amp;", '"': "&quot;", "'": "&apos;"
+  })[character] || character);
+}
+
+function columnName(index: number) {
+  let number = index + 1;
+  let name = "";
+  while (number > 0) {
+    const remainder = (number - 1) % 26;
+    name = String.fromCharCode(65 + remainder) + name;
+    number = Math.floor((number - 1) / 26);
+  }
+  return name;
+}
+
+function createWorkbook(sheets: Array<{ name: string; rows: Array<Array<string | number>> }>) {
+  const contentTypes = [
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+    '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">',
+    '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>',
+    '<Default Extension="xml" ContentType="application/xml"/>',
+    '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>',
+    ...sheets.map((_, index) => `<Override PartName="/xl/worksheets/sheet${index + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`),
+    '</Types>'
+  ].join("");
+  const workbook = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>${sheets.map((sheet, index) => `<sheet name="${escapeXml(sheet.name)}" sheetId="${index + 1}" r:id="rId${index + 1}"/>`).join("")}</sheets></workbook>`;
+  const workbookRelations = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${sheets.map((_, index) => `<Relationship Id="rId${index + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${index + 1}.xml"/>`).join("")}</Relationships>`;
+  const worksheetFiles = Object.fromEntries(sheets.map((sheet, sheetIndex) => {
+    const rows = sheet.rows.map((row, rowIndex) => {
+      const cells = row.map((value, columnIndex) => {
+        const address = `${columnName(columnIndex)}${rowIndex + 1}`;
+        if (typeof value === "number") return `<c r="${address}"><v>${value}</v></c>`;
+        return `<c r="${address}" t="inlineStr"><is><t xml:space="preserve">${escapeXml(value)}</t></is></c>`;
+      }).join("");
+      return `<row r="${rowIndex + 1}">${cells}</row>`;
+    }).join("");
+    return [`xl/worksheets/sheet${sheetIndex + 1}.xml`, strToU8(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>${rows}</sheetData></worksheet>`)];
+  }));
+  const files = {
+    "[Content_Types].xml": strToU8(contentTypes),
+    "_rels/.rels": strToU8('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>'),
+    "xl/workbook.xml": strToU8(workbook),
+    "xl/_rels/workbook.xml.rels": strToU8(workbookRelations),
+    ...worksheetFiles
+  };
+  return zipSync(files, { level: 6 });
+}
+
+function downloadWorkbook(filename: string, sheets: Array<{ name: string; rows: Array<Array<string | number>> }>) {
+  const workbook = createWorkbook(sheets);
+  const blob = new Blob([workbook], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = filename;
+  anchor.click();
+  URL.revokeObjectURL(url);
+}
+
 export default function App() {
-  const [session, setSession] = useState<any>(null);
+  const [session, setSession] = useState<AuthSession | null>(null);
   const [profile, setProfile] = useState<Profile | null>(null);
   const [stores, setStores] = useState<StoreRow[]>([]);
+  const [profiles, setProfiles] = useState<Profile[]>([]);
   const [storeId, setStoreId] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [fullName, setFullName] = useState("");
+  const [authMode, setAuthMode] = useState<"signin" | "signup">("signin");
+  const [needsPasswordSetup, setNeedsPasswordSetup] = useState(isPasswordSetupRedirect);
+  const [forgotPassword, setForgotPassword] = useState(false);
+  const [showPasswordForm, setShowPasswordForm] = useState(false);
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [invitePassword, setInvitePassword] = useState("");
+  const [invitePasswordConfirm, setInvitePasswordConfirm] = useState("");
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState({ text: "Siap digunakan.", type: "neutral" });
   const [stock, setStock] = useState<StockRow[]>([]);
+  const [nonImeiStock, setNonImeiStock] = useState<NonImeiStockRow[]>([]);
+  const [nonImeiDrafts, setNonImeiDrafts] = useState<Record<string, string>>({});
   const [activeSession, setActiveSession] = useState<SessionRow | null>(null);
   const [sessionName, setSessionName] = useState("");
   const [imei, setImei] = useState("");
   const [duplicates, setDuplicates] = useState(0);
   const [filter, setFilter] = useState("all");
+  const [scanEventFilter, setScanEventFilter] = useState<"all" | "duplicate">("all");
   const [search, setSearch] = useState("");
   const [history, setHistory] = useState<SessionRow[]>([]);
+  const [scanEvents, setScanEvents] = useState<ScanEvent[]>([]);
+  const [onlineUsers, setOnlineUsers] = useState<OnlineUser[]>([]);
+  const [storeOverview, setStoreOverview] = useState<StoreOverview[]>([]);
+  const [exportSessionId, setExportSessionId] = useState("");
+  const [minutesWitness, setMinutesWitness] = useState("");
+  const [minutesNotes, setMinutesNotes] = useState("");
+  const [newStoreId, setNewStoreId] = useState("");
+  const [newStoreName, setNewStoreName] = useState("");
+  const [inviteName, setInviteName] = useState("");
+  const [inviteEmail, setInviteEmail] = useState("");
+  const [inviteStoreId, setInviteStoreId] = useState("");
+  const [inviteRole, setInviteRole] = useState<"tsh" | "store_leader" | "staff">("staff");
+  const [accountImportFailures, setAccountImportFailures] = useState<AccountImportFailure[]>([]);
+  const scanEventIds = useRef(new Set<string>());
+  const playedScanIds = useRef(new Set<string>());
+  const audioContext = useRef<AudioContext | null>(null);
   const scannerRef = useRef<Html5Qrcode | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -73,30 +180,64 @@ export default function App() {
 
   useEffect(() => {
     if (!supabase) return;
-    supabase.auth.getSession().then(({ data }) => setSession(data.session));
-    const { data } = supabase.auth.onAuthStateChange((_event, nextSession) => setSession(nextSession));
+    supabase.auth.getSession().then(({ data, error }) => {
+      if (error) notify(`Gagal memeriksa sesi login: ${error.message}`, "bad");
+      setSession(data.session);
+    });
+    const { data } = supabase.auth.onAuthStateChange((event, nextSession) => {
+      if (event === "PASSWORD_RECOVERY") setNeedsPasswordSetup(true);
+      setSession(nextSession);
+    });
     return () => data.subscription.unsubscribe();
   }, []);
 
   useEffect(() => {
-    if (!supabase || !session) return;
+    if (!supabase) return;
+    if (!session) {
+      setProfile(null);
+      setProfiles([]);
+      setStores([]);
+      setStoreId("");
+      setActiveSession(null);
+      setStock([]);
+      setNonImeiStock([]);
+      setNonImeiDrafts({});
+      return;
+    }
     (async () => {
       const { data: profileData, error } = await supabase
-        .from("profiles").select("id,full_name,role,store_id").eq("id", session.user.id).maybeSingle();
+        .from("profiles").select("id,full_name,email,role,store_id,must_change_password").eq("id", session.user.id).maybeSingle();
       if (error) { notify(error.message, "bad"); return; }
-      if (!profileData) { notify("Akunnya belum memiliki profil/toko. Hubungi administrator.", "bad"); return; }
+      if (!profileData) { notify("Profil akun belum tersedia. Hubungi administrator.", "bad"); return; }
       setProfile(profileData as Profile);
-      if (profileData.store_id) setStoreId(profileData.store_id);
+      setNeedsPasswordSetup(Boolean(profileData.must_change_password) || isPasswordSetupRedirect);
+      if (profileData.role === "tsh") {
+        setStores([]);
+        setStoreId("");
+        return;
+      }
       const { data: storeData, error: storeError } = await supabase
         .from("stores").select("id,name").order("name");
-      if (!storeError) setStores((storeData ?? []) as StoreRow[]);
+      if (storeError) { notify(`Gagal memuat daftar toko: ${storeError.message}`, "bad"); return; }
+      const availableStores = (storeData ?? []) as StoreRow[];
+      setStores(availableStores);
+      if (profileData.store_id && availableStores.some(store => store.id === profileData.store_id)) {
+        setStoreId(profileData.store_id);
+      } else if (profileData.role === "super_admin") {
+        setStoreId("");
+      } else {
+        setStoreId("");
+      }
     })();
   }, [session]);
 
-  const loadStock = async (selectedStore = storeId) => {
+  const loadStock = async (selectedStore = storeId, selectedSessionId?: string) => {
     if (!supabase || !selectedStore) return;
-    const { data, error } = await supabase
-      .from("stock_items").select("imei,brand,device_type").eq("store_id", selectedStore).order("imei");
+    const { data, error } = selectedSessionId
+      ? await supabase.from("session_stock_items").select("imei,brand,device_type")
+        .eq("store_id", selectedStore).eq("session_id", selectedSessionId).order("imei")
+      : await supabase.from("stock_items").select("imei,brand,device_type")
+        .eq("store_id", selectedStore).order("imei");
     if (error) { notify(error.message, "bad"); return; }
     setStock((data ?? []).map((row: any) => ({
       imei: normalizeImei(row.imei), brand: row.brand || "-", type: row.device_type || "-",
@@ -104,87 +245,496 @@ export default function App() {
     })));
   };
 
+  const loadNonImeiStock = async (selectedStore = storeId, selectedSessionId?: string) => {
+    if (!supabase || !selectedStore) return;
+    const { data, error } = selectedSessionId
+      ? await supabase.from("session_non_imei_stock_items")
+        .select("material,description,expected_quantity,counted_quantity,counted_by_name,counted_at")
+        .eq("store_id", selectedStore).eq("session_id", selectedSessionId).order("material")
+      : await supabase.from("non_imei_stock_items")
+        .select("material,description,expected_quantity")
+        .eq("store_id", selectedStore).order("material");
+    if (error) { notify(`Gagal memuat master data non-IMEI: ${error.message}`, "bad"); return; }
+    setNonImeiStock((data ?? []).map(row => ({
+      material: row.material,
+      description: row.description || "-",
+      expected_quantity: Number(row.expected_quantity),
+      counted_quantity: "counted_quantity" in row && row.counted_quantity !== null
+        ? Number(row.counted_quantity)
+        : null,
+      counted_by_name: "counted_by_name" in row && typeof row.counted_by_name === "string" ? row.counted_by_name : null,
+      counted_at: "counted_at" in row && typeof row.counted_at === "string" ? row.counted_at : null
+    })));
+    setNonImeiDrafts({});
+  };
+
   const loadHistory = async (selectedStore = storeId) => {
     if (!supabase || !selectedStore) return;
-    const { data } = await supabase
+    const { data, error } = await supabase
       .from("opname_sessions").select("*").eq("store_id", selectedStore).order("started_at", { ascending: false }).limit(50);
-    setHistory((data ?? []) as SessionRow[]);
+    if (error) { notify(`Gagal memuat riwayat sesi: ${error.message}`, "bad"); return; }
+    const sessions = (data ?? []) as SessionRow[];
+    setHistory(sessions);
+    setExportSessionId(current => sessions.some(row => row.id === current && row.status === "closed")
+      ? current
+      : sessions.find(row => row.status === "closed")?.id || "");
   };
 
   useEffect(() => {
     if (!storeId) return;
-    loadStock(storeId);
-    loadHistory(storeId);
+    (async () => {
+      const { data, error } = await supabase!
+        .from("opname_sessions").select("*").eq("store_id", storeId).eq("status", "active")
+        .order("started_at", { ascending: false }).limit(1).maybeSingle();
+      if (error) { notify(`Gagal memeriksa sesi aktif: ${error.message}`, "bad"); return; }
+      const currentSession = data as SessionRow | null;
+      await loadStock(storeId, currentSession?.id);
+      await loadNonImeiStock(storeId, currentSession?.id);
+      await loadHistory(storeId);
+      setActiveSession(currentSession);
+    })();
   }, [storeId]);
+
+  useEffect(() => {
+    if (!supabase || !storeId) return;
+    const client = supabase;
+    const channel = client.channel(`store-sessions-${storeId}`)
+      .on("postgres_changes", {
+        event: "*",
+        schema: "public",
+        table: "opname_sessions",
+        filter: `store_id=eq.${storeId}`
+      }, payload => {
+        const updatedSession = payload.new as SessionRow;
+        if (payload.eventType === "INSERT" && updatedSession.status === "active") {
+          setActiveSession(updatedSession);
+          void loadStock(storeId, updatedSession.id);
+          void loadNonImeiStock(storeId, updatedSession.id);
+        } else if (payload.eventType === "UPDATE" && updatedSession.status === "closed") {
+          setActiveSession(current => current?.id === updatedSession.id ? null : current);
+          void loadHistory(storeId);
+        }
+      })
+      .subscribe(status => {
+        if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
+          notify("Koneksi realtime sesi toko terputus. Muat ulang halaman untuk mencoba kembali.", "bad");
+        }
+      });
+    return () => { void client.removeChannel(channel); };
+  }, [storeId]);
+
+  const applyScanEvent = useCallback((event: ScanEvent) => {
+    if (!event.id || scanEventIds.current.has(event.id)) return;
+    scanEventIds.current.add(event.id);
+    setScanEvents(events => [event, ...events].slice(0, 30));
+    if (event.result === "duplicate") setDuplicates(value => value + 1);
+    if (event.result === "found") {
+      const code = normalizeImei(event.imei);
+      setStock(rows => rows.map(row => row.imei === code
+        ? { ...row, found: true, method: event.method || "Realtime", time: event.scanned_at }
+        : row));
+    }
+  }, []);
+
+  const playScanSound = useCallback((result: ScanEvent["result"], eventId: string) => {
+    if (!window.AudioContext) return;
+    if (playedScanIds.current.has(eventId)) return;
+    playedScanIds.current.add(eventId);
+    const context = audioContext.current ?? new window.AudioContext();
+    audioContext.current = context;
+    void context.resume().then(() => {
+      const oscillator = context.createOscillator();
+      const gain = context.createGain();
+      oscillator.type = "sine";
+      oscillator.frequency.value = result === "found" ? 880 : 260;
+      gain.gain.setValueAtTime(0.16, context.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, context.currentTime + 0.16);
+      oscillator.connect(gain);
+      gain.connect(context.destination);
+      oscillator.start();
+      oscillator.stop(context.currentTime + 0.16);
+    }).catch(error => {
+      const detail = error instanceof Error ? error.message : "audio tidak tersedia";
+      notify(`Scan tersimpan, tetapi bunyi indikator gagal diputar: ${detail}`, "bad");
+    });
+  }, []);
+
+  const prepareScanAudio = () => {
+    if (!window.AudioContext) return;
+    audioContext.current ??= new window.AudioContext();
+    void audioContext.current.resume().catch(error => {
+      const detail = error instanceof Error ? error.message : "audio tidak tersedia";
+      notify(`Audio scan tidak dapat diaktifkan: ${detail}`, "bad");
+    });
+  };
+
+  useEffect(() => {
+    if (!supabase || !activeSession) return;
+    const client = supabase;
+    scanEventIds.current = new Set();
+    playedScanIds.current = new Set();
+    setScanEventFilter("all");
+    setScanEvents([]);
+    setDuplicates(0);
+    const channel = client.channel(`opname-${activeSession.id}`)
+      .on("postgres_changes", {
+        event: "INSERT",
+        schema: "public",
+        table: "scan_events",
+        filter: `session_id=eq.${activeSession.id}`
+      }, payload => {
+        const event = payload.new as ScanEvent;
+        applyScanEvent(event);
+        playScanSound(event.result, event.id);
+      })
+      .subscribe(status => {
+        if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
+          notify("Koneksi realtime terputus. Muat ulang halaman untuk mencoba kembali.", "bad");
+        }
+      });
+    (async () => {
+      const { data, error } = await client.from("scan_events")
+        .select("id,imei,result,method,scanned_at,scanned_by_name").eq("session_id", activeSession.id)
+        .order("scanned_at", { ascending: false });
+      if (error) { notify(`Gagal memuat hasil sesi aktif: ${error.message}`, "bad"); return; }
+      [...(data ?? [])].reverse().forEach(event => applyScanEvent(event as ScanEvent));
+    })();
+    return () => { void client.removeChannel(channel); };
+  }, [activeSession, applyScanEvent, playScanSound]);
+
+  useEffect(() => {
+    if (!supabase || !activeSession) return;
+    const client = supabase;
+    const channel = client.channel(`non-imei-counts-${activeSession.id}`)
+      .on("postgres_changes", {
+        event: "UPDATE",
+        schema: "public",
+        table: "session_non_imei_stock_items",
+        filter: `session_id=eq.${activeSession.id}`
+      }, payload => {
+        const updated = payload.new as NonImeiStockRow;
+        setNonImeiStock(rows => rows.map(row => row.material === updated.material ? {
+          ...row,
+          counted_quantity: updated.counted_quantity,
+          counted_by_name: updated.counted_by_name,
+          counted_at: updated.counted_at
+        } : row));
+      })
+      .subscribe(status => {
+        if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
+          notify("Koneksi realtime hitungan non-IMEI terputus.", "bad");
+        }
+      });
+    return () => { void client.removeChannel(channel); };
+  }, [activeSession]);
+
+  const loadOnlineUsers = async () => {
+    if (!supabase) return;
+    const { data, error } = await supabase.rpc("get_online_users");
+    if (error) { notify(`Gagal memantau akun online: ${error.message}`, "bad"); return; }
+    setOnlineUsers((data ?? []) as OnlineUser[]);
+  };
+
+  const loadStoreOverview = async () => {
+    if (!supabase) return;
+    const { data, error } = await supabase.rpc("get_store_so_overview");
+    if (error) { notify(`Gagal memuat ringkasan SO toko: ${error.message}`, "bad"); return; }
+    setStoreOverview((data ?? []) as StoreOverview[]);
+  };
+
+  const loadProfiles = async () => {
+    if (!supabase || profile?.role !== "super_admin") return;
+    const { data, error } = await supabase.from("profiles")
+      .select("id,full_name,email,role,store_id,must_change_password").order("full_name");
+    if (error) { notify(`Gagal memuat pengguna: ${error.message}`, "bad"); return; }
+    setProfiles((data ?? []) as Profile[]);
+  };
+
+  useEffect(() => {
+    if (!profile) return;
+    if (profile.role === "super_admin") {
+      loadProfiles();
+      loadOnlineUsers();
+    }
+    if (profile.role === "tsh") loadStoreOverview();
+  }, [profile]);
+
+  useEffect(() => {
+    if (!supabase || !session || !profile) return;
+    const client = supabase;
+    const updatePresence = async () => {
+      const { error } = await client.rpc("update_user_presence", {
+        p_store_id: storeId || null,
+        p_session_id: activeSession?.id || null,
+        p_is_online: true
+      });
+      if (error) notify(`Gagal memperbarui status online: ${error.message}`, "bad");
+    };
+    void updatePresence();
+    const timer = window.setInterval(updatePresence, 30_000);
+    return () => window.clearInterval(timer);
+  }, [session?.user.id, profile?.id, storeId, activeSession?.id]);
+
+  useEffect(() => {
+    if (profile?.role !== "super_admin") return;
+    const timer = window.setInterval(loadOnlineUsers, 10_000);
+    return () => window.clearInterval(timer);
+  }, [profile?.role]);
+
+  useEffect(() => {
+    if (profile?.role !== "tsh") return;
+    const timer = window.setInterval(loadStoreOverview, 20_000);
+    return () => window.clearInterval(timer);
+  }, [profile?.role]);
 
   const foundCount = useMemo(() => stock.filter(row => row.found).length, [stock]);
   const progress = stock.length ? Math.round(foundCount / stock.length * 100) : 0;
+  const nonImeiTotals = useMemo(() => nonImeiStock.reduce((totals, row) => ({
+    expected: totals.expected + row.expected_quantity,
+    counted: totals.counted + (row.counted_quantity ?? 0),
+    countedItems: totals.countedItems + (row.counted_quantity === null ? 0 : 1),
+    missing: totals.missing + (row.counted_quantity === null ? 0 : Math.max(row.expected_quantity - row.counted_quantity, 0)),
+    surplus: totals.surplus + (row.counted_quantity === null ? 0 : Math.max(row.counted_quantity - row.expected_quantity, 0))
+  }), { expected: 0, counted: 0, countedItems: 0, missing: 0, surplus: 0 }), [nonImeiStock]);
   const filteredStock = useMemo(() => stock.filter(row => {
     const matchesFilter = filter === "all" || (filter === "found" && row.found) || (filter === "missing" && !row.found);
     const query = search.trim().toLowerCase();
     const matchesSearch = !query || [row.imei, row.brand, row.type].join(" ").toLowerCase().includes(query);
     return matchesFilter && matchesSearch;
   }), [stock, filter, search]);
+  const filteredScanEvents = useMemo(() => scanEventFilter === "duplicate"
+    ? scanEvents.filter(event => event.result === "duplicate")
+    : scanEvents, [scanEvents, scanEventFilter]);
+  const focusStockList = (nextFilter: "all" | "found" | "missing") => {
+    setFilter(nextFilter);
+    setScanEventFilter("all");
+    document.getElementById("imei-list")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  };
+  const focusDuplicateScans = () => {
+    setScanEventFilter("duplicate");
+    document.getElementById("scan-log")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  };
 
   async function signIn(event: React.FormEvent) {
     event.preventDefault();
     if (!supabase) return;
     setBusy(true);
-    const { error } = await supabase.auth.signInWithPassword({ email, password });
-    if (error) notify(error.message, "bad");
+    if (authMode === "signup") {
+      const { error } = await supabase.auth.signUp({
+        email,
+        password,
+        options: { data: { full_name: fullName.trim() } }
+      });
+      if (error) notify(error.message, "bad");
+      else notify("Pendaftaran diterima. Akun baru berstatus karyawan dan perlu ditetapkan ke toko oleh Super Admin.", "good");
+    } else {
+      const { error } = await supabase.auth.signInWithPassword({ email, password });
+      if (error) notify(error.message, "bad");
+    }
     setBusy(false);
+  }
+
+  async function sendPasswordReset(event: React.FormEvent) {
+    event.preventDefault();
+    if (!supabase) return;
+    setBusy(true);
+    const { error } = await supabase.auth.resetPasswordForEmail(email.trim(), {
+      redirectTo: window.location.origin
+    });
+    setBusy(false);
+    if (error) {
+      notify(`Gagal mengirim email pemulihan: ${error.message}`, "bad");
+      return;
+    }
+    notify("Jika email terdaftar, tautan pemulihan password akan dikirim.", "good");
   }
 
   async function signOut() {
-    await supabase?.auth.signOut();
+    const { error: presenceError } = await supabase!.rpc("update_user_presence", {
+      p_store_id: null,
+      p_session_id: null,
+      p_is_online: false
+    });
+    if (presenceError) notify(`Gagal memperbarui status online saat keluar: ${presenceError.message}`, "bad");
+    const { error } = await supabase!.auth.signOut();
+    if (error) { notify(`Gagal keluar: ${error.message}`, "bad"); return; }
     setProfile(null); setStoreId(""); setActiveSession(null);
+    setNeedsPasswordSetup(false);
+    setShowPasswordForm(false);
+    setCurrentPassword("");
+    setInvitePassword("");
+    setInvitePasswordConfirm("");
   }
 
-  async function importCsv(file: File) {
-    if (!storeId) { notify("Pilih toko terlebih dahulu.", "bad"); return; }
-    const text = await file.text();
-    const rows = parseCsv(text);
-    if (rows.length < 2) { notify("CSV tidak memiliki data.", "bad"); return; }
-    const headers = rows[0].map(header => header.trim().toLowerCase());
-    const imeiIndex = headers.findIndex(h => /imei|serial|sn/.test(h));
-    const brandIndex = headers.findIndex(h => /brand|merek/.test(h));
-    const typeIndex = headers.findIndex(h => /tipe|type|model/.test(h));
-    if (imeiIndex < 0) { notify("Kolom IMEI tidak ditemukan di header CSV.", "bad"); return; }
-    const unique = new Map<string, { imei: string; brand: string | null; device_type: string | null }>();
-    rows.slice(1).forEach(row => {
-      const imeiValue = normalizeImei(row[imeiIndex]);
-      if (imeiValue) unique.set(imeiValue, {
-        imei: imeiValue,
-        brand: brandIndex >= 0 ? row[brandIndex]?.trim() || null : null,
-        device_type: typeIndex >= 0 ? row[typeIndex]?.trim() || null : null
-      });
-    });
-    const items = [...unique.values()].map(item => ({ ...item, store_id: storeId }));
-    if (!items.length) { notify("Tidak ada IMEI valid pada file.", "bad"); return; }
+  async function savePasswordChange(event: React.FormEvent) {
+    event.preventDefault();
+    if (!supabase || !session) return;
+    if (invitePassword.length < 8) {
+      notify("Password baru minimal 8 karakter.", "bad");
+      return;
+    }
+    if (invitePassword !== invitePasswordConfirm) {
+      notify("Konfirmasi password tidak sama.", "bad");
+      return;
+    }
     setBusy(true);
-    const { error } = await supabase!.from("stock_items").upsert(items, { onConflict: "store_id,imei" });
+    if (!needsPasswordSetup) {
+      if (!currentPassword || !session.user.email) {
+        setBusy(false);
+        notify("Masukkan password saat ini untuk melanjutkan.", "bad");
+        return;
+      }
+      const { error: verifyError } = await supabase.auth.signInWithPassword({
+        email: session.user.email,
+        password: currentPassword
+      });
+      if (verifyError) {
+        setBusy(false);
+        notify(`Password saat ini tidak valid: ${verifyError.message}`, "bad");
+        return;
+      }
+    }
+    const { error } = await supabase.auth.updateUser({ password: invitePassword });
+    if (error) {
+      setBusy(false);
+      notify(`Gagal menetapkan password: ${error.message}`, "bad");
+      return;
+    }
+    const { error: profileError } = await supabase.rpc("complete_password_setup");
     setBusy(false);
-    if (error) { notify(error.message, "bad"); return; }
+    if (profileError) {
+      notify(`Password berubah, tetapi status pergantian belum tersimpan: ${profileError.message}`, "bad");
+      return;
+    }
+    setNeedsPasswordSetup(false);
+    setShowPasswordForm(false);
+    setProfile(current => current ? { ...current, must_change_password: false } : current);
+    setCurrentPassword("");
+    setInvitePassword("");
+    setInvitePasswordConfirm("");
+    window.history.replaceState({}, document.title, window.location.pathname);
+    notify("Password berhasil diperbarui.", "good");
+  }
+
+  async function importStockFile(file: File) {
+    if (!storeId || profile?.role !== "store_leader") {
+      notify("Hanya Store Leader yang dapat mengimpor stok.", "bad");
+      return;
+    }
+    let serialRows: unknown[][];
+    let nonImeiRows: unknown[][] = [];
+    try {
+      if (file.name.toLowerCase().endsWith(".csv")) {
+        serialRows = parseCsv(await file.text());
+      } else if (file.name.toLowerCase().endsWith(".xlsx")) {
+        const { default: readXlsxFile } = await import("read-excel-file/browser");
+        const sheets = await readXlsxFile(file);
+        const imeiSheet = sheets.find(sheet => normalizeSheetName(sheet.sheet) === "masterdataimei");
+        const nonImeiSheet = sheets.find(sheet => normalizeSheetName(sheet.sheet) === "masterdatanonimei");
+        if (imeiSheet || nonImeiSheet) {
+          if (!imeiSheet || !nonImeiSheet) {
+            throw new Error("Template harus memiliki sheet master data imei dan master data non imei.");
+          }
+          serialRows = imeiSheet.data;
+          nonImeiRows = nonImeiSheet.data;
+        } else if (sheets[0]) {
+          serialRows = sheets[0].data;
+        } else {
+          throw new Error("File Excel tidak memiliki sheet data.");
+        }
+      } else {
+        throw new Error("Format file tidak didukung. Pilih CSV atau Excel .xlsx.");
+      }
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : "format file tidak dapat dibaca";
+      notify(`Gagal membaca file stok: ${detail}`, "bad");
+      return;
+    }
+    let imeiItems: ImeiImportItem[];
+    let nonImeiItems: NonImeiImportItem[];
+    let rowsWithoutSerial: number;
+    try {
+      const parsedImei = parseImeiMaster(serialRows);
+      imeiItems = parsedImei.items;
+      rowsWithoutSerial = parsedImei.rowsWithoutSerial;
+      nonImeiItems = nonImeiRows.length ? parseNonImeiMaster(nonImeiRows) : [];
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : "format data tidak valid";
+      notify(`Stok tidak diimpor: ${detail}`, "bad");
+      return;
+    }
+    if (!imeiItems.length && !nonImeiItems.length) {
+      notify("Tidak ada data IMEI atau barang non-IMEI yang dapat diimpor.", "bad");
+      return;
+    }
+    setBusy(true);
+    const { error } = await supabase!.rpc("import_opname_stock", {
+      p_store_id: storeId,
+      p_imei_items: imeiItems,
+      p_non_imei_items: nonImeiItems
+    });
+    setBusy(false);
+    if (error) { notify(`Gagal mengimpor stok: ${error.message}`, "bad"); return; }
     await loadStock(storeId);
-    notify(`${items.length} IMEI berhasil dimuat ke stok toko.`, "good");
+    await loadNonImeiStock(storeId);
+    notify(`${imeiItems.length} IMEI dan ${nonImeiItems.length} barang non-IMEI berhasil dimuat.${rowsWithoutSerial ? ` ${rowsWithoutSerial} baris tanpa serial/IMEI dilewati karena dianggap tidak ada stok.` : ""}`, "good");
+  }
+
+  async function importAccountsFile(file: File) {
+    if (!supabase || profile?.role !== "super_admin") {
+      notify("Hanya Super Admin yang dapat mengimpor akun.", "bad");
+      return;
+    }
+    setBusy(true);
+    setAccountImportFailures([]);
+    try {
+      const { default: readXlsxFile } = await import("read-excel-file/browser");
+      const sheets = await readXlsxFile(file);
+      const accountSheet = sheets.find(sheet => normalizeSheetName(sheet.sheet) === "daftarakun");
+      if (!accountSheet) throw new Error("Sheet DAFTAR AKUN tidak ditemukan.");
+      const accounts = parseAccountTemplate(accountSheet.data, stores);
+      const { data, error } = await supabase.functions.invoke("admin-create-user", {
+        body: { accounts }
+      });
+      if (error) {
+        notify(`Gagal mengimpor akun: ${error.message}`, "bad");
+        return;
+      }
+      const created = Array.isArray(data?.created) ? data.created as Profile[] : [];
+      const failures = Array.isArray(data?.failures) ? data.failures as AccountImportFailure[] : [];
+      setAccountImportFailures(failures);
+      if (created.length) await loadProfiles();
+      notify(
+        `${created.length} akun berhasil dibuat${failures.length ? `; ${failures.length} gagal. Periksa rincian tanpa password di bawah.` : "."}`,
+        failures.length ? "bad" : "good"
+      );
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : "format file tidak dapat dibaca";
+      notify(`Gagal membaca template akun: ${detail}`, "bad");
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function startSession() {
-    if (!supabase || !storeId) return;
+    if (!supabase || !storeId || !session) return;
     setBusy(true);
-    const { data, error } = await supabase.from("opname_sessions").insert({
-      store_id: storeId,
-      name: sessionName.trim() || "Stock Opname",
-      created_by: session.user.id,
-      total_expected: stock.length,
-      status: "active"
-    }).select("*").single();
+    const { data, error } = await supabase.rpc("start_opname_session", {
+      p_store_id: storeId,
+      p_name: sessionName.trim() || "Stock Opname"
+    });
     setBusy(false);
-    if (error) { notify(error.message, "bad"); return; }
+    if (error) { notify(`Gagal memulai sesi: ${error.message}`, "bad"); return; }
+    const newSession = (data?.[0] ?? null) as SessionRow | null;
+    if (!newSession) { notify("Database tidak mengembalikan sesi aktif.", "bad"); return; }
+    await loadStock(storeId, newSession.id);
+    await loadNonImeiStock(storeId, newSession.id);
     setDuplicates(0);
-    setStock(rows => rows.map(row => ({ ...row, found: false, method: "", time: "" })));
-    setActiveSession(data as SessionRow);
-    notify(`Sesi opname ${stores.find(s => s.id === storeId)?.name || storeId} dimulai.`, "good");
+    scanEventIds.current = new Set();
+    setActiveSession(newSession);
+    notify(newSession.created_by === session.user.id
+      ? `Sesi opname ${stores.find(s => s.id === storeId)?.name || storeId} dimulai.`
+      : `Bergabung ke sesi aktif di ${stores.find(s => s.id === storeId)?.name || storeId}.`, "good");
   }
 
   async function finishSession() {
@@ -195,7 +745,7 @@ export default function App() {
       status: "closed",
       total_expected: stock.length,
       total_found: foundCount
-    }).eq("id", activeSession.id);
+    }).eq("id", activeSession.id).eq("status", "active");
     setBusy(false);
     if (error) { notify(error.message, "bad"); return; }
     await stopCamera();
@@ -205,47 +755,74 @@ export default function App() {
   }
 
   async function recordScan(raw: string, method: string) {
+    prepareScanAudio();
     const code = normalizeImei(raw);
     if (!activeSession) { notify("Mulai sesi opname terlebih dahulu.", "bad"); return; }
-    if (!/^[0-9A-Za-z]{8,20}$/.test(code)) { notify("Format IMEI tidak valid.", "bad"); return; }
-    const row = stock.find(item => item.imei === code);
-    if (!row) {
-      const { error } = await supabase!.from("scan_events").insert({
-        session_id: activeSession.id, store_id: storeId, imei: code,
-        result: "unlisted", method, scanned_by: session.user.id
-      });
-      if (error) { notify(`IMEI tidak terdaftar; gagal menyimpan log: ${error.message}`, "bad"); return; }
-      notify(`IMEI ${code} tidak terdaftar dalam stok toko.`, "bad");
-      return;
-    }
-    if (row.found) {
-      setDuplicates(value => value + 1);
-      const { error } = await supabase!.from("scan_events").insert({
-        session_id: activeSession.id, store_id: storeId, imei: code,
-        result: "duplicate", method, scanned_by: session.user.id
-      });
-      if (error) { notify(`Duplikat terdeteksi; gagal menyimpan log: ${error.message}`, "bad"); return; }
-      notify(`IMEI ${code} sudah pernah dihitung.`, "bad");
-      return;
-    }
-    const time = new Date().toISOString();
-    const { error: eventError } = await supabase!.from("scan_events").insert({
-      session_id: activeSession.id, store_id: storeId, imei: code,
-      result: "found", method, scanned_by: session.user.id
+    if (!/^[0-9A-Z\/.*_]{8,40}$/.test(code)) { notify("Format IMEI/serial tidak valid.", "bad"); return; }
+    const { data, error } = await supabase!.rpc("record_imei_scan", {
+      p_session_id: activeSession.id,
+      p_imei: code,
+      p_method: method
     });
-    if (eventError) { notify(`Gagal menyimpan log scan: ${eventError.message}`, "bad"); return; }
-    const { error: scanError } = await supabase!.from("imei_scans").upsert({
-      imei: code, store_id: storeId, brand: row.brand === "-" ? null : row.brand,
-      device_type: row.type === "-" ? null : row.type, scanned_by: session.user.id,
-      session_id: activeSession.id, scanned_at: time
-    }, { onConflict: "store_id,imei" });
-    if (scanError) { notify(`Scan tercatat pada sesi tetapi gagal memperbarui riwayat IMEI: ${scanError.message}`, "bad"); return; }
-    setStock(rows => rows.map(item => item.imei === code ? { ...item, found: true, method, time } : item));
-    notify(`IMEI ${code} berhasil dihitung.`, "good");
+    if (error) { notify(`Gagal menyimpan scan: ${error.message}`, "bad"); return; }
+    const result = data as { result: ScanEvent["result"]; event_id: string; imei: string; scanned_at: string; scanned_by_name: string | null };
+    playScanSound(result.result, result.event_id);
+    applyScanEvent({
+      id: result.event_id,
+      imei: result.imei,
+      result: result.result,
+      method,
+      scanned_at: result.scanned_at,
+      scanned_by_name: result.scanned_by_name
+    });
+    if (result.result === "found") notify(`IMEI ${code} berhasil dihitung.`, "good");
+    else if (result.result === "duplicate") notify(`IMEI ${code} sudah pernah dihitung dalam sesi ini.`, "bad");
+    else notify(`IMEI ${code} tidak terdaftar dalam stok toko.`, "bad");
+  }
+
+  async function saveNonImeiCount(material: string) {
+    if (!supabase || !activeSession) return;
+    const currentItem = nonImeiStock.find(item => item.material === material);
+    if (!currentItem) { notify("Material tidak ditemukan pada sesi aktif.", "bad"); return; }
+    const rawCount = nonImeiDrafts[material] ?? String(currentItem.counted_quantity ?? "");
+    const countedQuantity = Number(rawCount);
+    if (!rawCount.trim() || !Number.isFinite(countedQuantity) || countedQuantity < 0) {
+      notify("Jumlah fisik harus berupa angka nol atau lebih.", "bad");
+      return;
+    }
+
+    setBusy(true);
+    const { data, error } = await supabase.rpc("record_non_imei_count", {
+      p_session_id: activeSession.id,
+      p_material: material,
+      p_counted_quantity: countedQuantity
+    });
+    setBusy(false);
+    if (error) { notify(`Gagal menyimpan hitungan ${material}: ${error.message}`, "bad"); return; }
+    const result = (data?.[0] ?? null) as {
+      material: string;
+      counted_quantity: number | string;
+      counted_by_name: string | null;
+      counted_at: string;
+    } | null;
+    if (!result) { notify("Hitungan tersimpan tetapi data tidak dikembalikan database.", "bad"); return; }
+    setNonImeiStock(rows => rows.map(row => row.material === material ? {
+      ...row,
+      counted_quantity: Number(result.counted_quantity),
+      counted_by_name: result.counted_by_name,
+      counted_at: result.counted_at
+    } : row));
+    setNonImeiDrafts(drafts => {
+      const next = { ...drafts };
+      delete next[material];
+      return next;
+    });
+    notify(`Hitungan ${material} tersimpan.`, "good");
   }
 
   async function startCamera() {
     if (!activeSession) { notify("Mulai sesi opname terlebih dahulu.", "bad"); return; }
+    prepareScanAudio();
     try {
       const scanner = new Html5Qrcode("reader");
       scannerRef.current = scanner;
@@ -256,17 +833,24 @@ export default function App() {
         () => {}
       );
       notify("Kamera aktif. Arahkan barcode IMEI ke bingkai.", "neutral");
-    } catch {
-      notify("Kamera gagal dibuka. Izinkan akses kamera dan gunakan HTTPS.", "bad");
+    } catch (error) {
+      const detail = error instanceof Error ? ` ${error.message}` : "";
+      notify(`Kamera gagal dibuka. Izinkan akses kamera dan gunakan HTTPS.${detail}`, "bad");
     }
   }
 
   async function stopCamera() {
-    if (scannerRef.current?.isScanning) {
-      await scannerRef.current.stop();
-      scannerRef.current.clear();
-      scannerRef.current = null;
+    const scanner = scannerRef.current;
+    if (scanner?.isScanning) {
+      try {
+        await scanner.stop();
+        scanner.clear();
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : "kesalahan tidak diketahui";
+        notify(`Gagal mematikan kamera: ${detail}`, "bad");
+      }
     }
+    scannerRef.current = null;
   }
 
   function exportResult() {
@@ -292,6 +876,266 @@ export default function App() {
     })));
   }
 
+  async function exportOpnameWorkbook() {
+    if (!supabase) return;
+    const selectedSession = history.find(row => row.id === exportSessionId && row.status === "closed");
+    if (!selectedSession) {
+      notify("Pilih sesi opname yang sudah selesai untuk membuat Excel.", "bad");
+      return;
+    }
+
+    setBusy(true);
+    const [stockResult, eventsResult, nonImeiResult] = await Promise.all([
+      supabase.from("session_stock_items")
+        .select("imei,brand,device_type")
+        .eq("session_id", selectedSession.id)
+        .order("imei"),
+      supabase.from("scan_events")
+        .select("id,imei,result,method,scanned_by_name,scanned_at")
+        .eq("session_id", selectedSession.id)
+        .order("scanned_at"),
+      supabase.from("session_non_imei_stock_items")
+        .select("material,description,expected_quantity,counted_quantity,counted_by_name,counted_at")
+        .eq("session_id", selectedSession.id)
+        .order("material")
+    ]);
+    setBusy(false);
+    if (stockResult.error) { notify(`Gagal memuat master data sesi: ${stockResult.error.message}`, "bad"); return; }
+    if (eventsResult.error) { notify(`Gagal memuat hasil scan sesi: ${eventsResult.error.message}`, "bad"); return; }
+    if (nonImeiResult.error) { notify(`Gagal memuat hasil opname non-IMEI: ${nonImeiResult.error.message}`, "bad"); return; }
+
+    const imeiMaster = (stockResult.data ?? []).map(row => ({
+      imei: normalizeImei(row.imei),
+      brand: row.brand || "-",
+      type: row.device_type || "-"
+    }));
+    const nonImeiMaster = (nonImeiResult.data ?? []).map(row => ({
+      material: row.material,
+      description: row.description || "-",
+      expected: Number(row.expected_quantity),
+      counted: row.counted_quantity === null ? null : Number(row.counted_quantity),
+      countedBy: row.counted_by_name || "-",
+      countedAt: row.counted_at
+    }));
+    const events = (eventsResult.data ?? []) as ScanEvent[];
+    const foundByImei = new Map(events.filter(event => event.result === "found")
+      .map(event => [normalizeImei(event.imei), event]));
+    const resultRows: Array<Array<string | number>> = [
+      ["Jenis", "No.", "IMEI / Material", "Brand", "Tipe / Deskripsi", "Stok Sistem", "Hasil Fisik / Status", "Selisih Fisik - Sistem", "Karyawan", "Metode", "Waktu"]
+    ];
+    imeiMaster.forEach((item, index) => {
+      const found = foundByImei.get(item.imei);
+      resultRows.push([
+        "IMEI",
+        index + 1,
+        item.imei,
+        item.brand,
+        item.type,
+        1,
+        found ? 1 : 0,
+        found ? 0 : -1,
+        found?.scanned_by_name || "-",
+        found?.method || "-",
+        found ? new Date(found.scanned_at).toLocaleString("id-ID") : "-"
+      ]);
+    });
+    events.filter(event => event.result !== "found").forEach(event => {
+      resultRows.push([
+        "IMEI",
+        resultRows.length,
+        normalizeImei(event.imei),
+        "-",
+        "-",
+        0,
+        event.result === "duplicate" ? "Duplikat" : "Tidak terdaftar",
+        0,
+        event.scanned_by_name || "-",
+        event.method || "-",
+        new Date(event.scanned_at).toLocaleString("id-ID")
+      ]);
+    });
+    nonImeiMaster.forEach((item, index) => {
+      resultRows.push([
+        "Non-IMEI",
+        index + 1,
+        item.material,
+        "-",
+        item.description,
+        item.expected,
+        item.counted ?? "Belum dihitung",
+        item.counted === null ? "-" : item.counted - item.expected,
+        item.countedBy,
+        "Hitung manual",
+        item.countedAt ? new Date(item.countedAt).toLocaleString("id-ID") : "-"
+      ]);
+    });
+
+    const expected = imeiMaster.length;
+    const found = foundByImei.size;
+    const missing = Math.max(0, expected - found);
+    const unlisted = events.filter(event => event.result === "unlisted").length;
+    const duplicateCount = events.filter(event => event.result === "duplicate").length;
+    const nonImeiExpected = nonImeiMaster.reduce((total, item) => total + item.expected, 0);
+    const nonImeiCounted = nonImeiMaster.reduce((total, item) => total + (item.counted ?? 0), 0);
+    const nonImeiUncounted = nonImeiMaster.filter(item => item.counted === null).length;
+    const nonImeiMissing = nonImeiMaster.reduce((total, item) => total
+      + (item.counted === null ? 0 : Math.max(item.expected - item.counted, 0)), 0);
+    const nonImeiSurplus = nonImeiMaster.reduce((total, item) => total
+      + (item.counted === null ? 0 : Math.max(item.counted - item.expected, 0)), 0);
+    const storeName = stores.find(store => store.id === selectedSession.store_id)?.name || selectedSession.store_id;
+    const minutesRows: Array<Array<string | number>> = [
+      ["BERITA ACARA STOCK OPNAME", ""],
+      ["Toko", storeName],
+      ["Kode Toko", selectedSession.store_id],
+      ["Nama Sesi", selectedSession.name],
+      ["Waktu Mulai", new Date(selectedSession.started_at).toLocaleString("id-ID")],
+      ["Waktu Selesai", selectedSession.ended_at ? new Date(selectedSession.ended_at).toLocaleString("id-ID") : "-"],
+      ["Stok Sistem IMEI", expected],
+      ["IMEI Ditemukan Fisik", found],
+      ["IMEI Belum Ditemukan", missing],
+      ["IMEI Tidak Terdaftar", unlisted],
+      ["Scan Duplikat", duplicateCount],
+      ["Stok Sistem Non-IMEI", nonImeiExpected],
+      ["Hitungan Fisik Non-IMEI", nonImeiCounted],
+      ["Material Non-IMEI Belum Dihitung", nonImeiUncounted],
+      ["Kekurangan Non-IMEI", nonImeiMissing],
+      ["Kelebihan Non-IMEI", nonImeiSurplus],
+      ["Total Stok Sistem", expected + nonImeiExpected],
+      ["Total Fisik Terdata", found + nonImeiCounted],
+      ["Pernyataan", `Pada sesi ${selectedSession.name}, telah dilakukan pemeriksaan fisik stok IMEI dan non-IMEI di ${storeName}. Rincian hasil tercantum pada sheet Hasil SO.`],
+      ["Catatan", minutesNotes.trim() || "-"],
+      ["Disiapkan oleh", profile?.full_name || session?.user.email || "-"],
+      ["Mengetahui / Saksi", minutesWitness.trim() || "-"],
+      ["Tanda Tangan", "____________________________"]
+    ];
+    const safeStoreName = selectedSession.store_id.replace(/[^A-Z0-9_-]/gi, "-");
+    downloadWorkbook(`hasil-so-${safeStoreName}-${selectedSession.started_at.slice(0, 10)}.xlsx`, [
+      {
+        name: "Master Data",
+        rows: [
+          ["MASTER DATA IMEI"],
+          ["No.", "IMEI / Serial", "Brand", "Tipe"],
+          ...imeiMaster.map((item, index) => [index + 1, item.imei, item.brand, item.type]),
+          [],
+          ["MASTER DATA NON-IMEI"],
+          ["No.", "Material", "Deskripsi", "Stok Sistem (Actual Inventory)"],
+          ...nonImeiMaster.map((item, index) => [index + 1, item.material, item.description, item.expected])
+        ]
+      },
+      { name: "Hasil SO", rows: resultRows },
+      { name: "Berita Acara", rows: minutesRows }
+    ]);
+    notify("Excel 3 sheet berhasil diunduh; master data berisi bagian IMEI dan non-IMEI.", "good");
+  }
+
+  async function createStore(event: React.FormEvent) {
+    event.preventDefault();
+    if (!supabase || profile?.role !== "super_admin") return;
+    const id = newStoreId.trim().toUpperCase();
+    const name = newStoreName.trim();
+    if (!/^[A-Z0-9_-]{2,20}$/.test(id) || !name) {
+      notify("Kode toko harus 2-20 karakter dan nama toko wajib diisi.", "bad");
+      return;
+    }
+    setBusy(true);
+    const { data, error } = await supabase.from("stores").insert({ id, name }).select("id,name").single();
+    setBusy(false);
+    if (error) { notify(`Gagal menambahkan toko: ${error.message}`, "bad"); return; }
+    setStores(rows => [...rows, data as StoreRow].sort((a, b) => a.name.localeCompare(b.name)));
+    setNewStoreId("");
+    setNewStoreName("");
+    notify(`Toko ${name} berhasil ditambahkan.`, "good");
+  }
+
+  async function inviteAccount(event: React.FormEvent) {
+    event.preventDefault();
+    if (!supabase || profile?.role !== "super_admin") return;
+    const name = inviteName.trim();
+    const accountEmail = inviteEmail.trim().toLowerCase();
+    if (!name || !accountEmail || (inviteRole !== "tsh" && !inviteStoreId)) {
+      notify("Nama dan email wajib diisi. Pilih toko untuk role Store Leader atau Karyawan.", "bad");
+      return;
+    }
+
+    setBusy(true);
+    const { data, error } = await supabase.functions.invoke("admin-create-user", {
+      body: {
+        full_name: name,
+        email: accountEmail,
+        store_id: inviteRole === "tsh" ? null : inviteStoreId,
+        role: inviteRole
+      }
+    });
+    setBusy(false);
+    if (error) {
+      let detail = error.message;
+      if (error.context instanceof Response) {
+        try {
+          const responseBody: unknown = await error.context.clone().json();
+          if (typeof responseBody === "object" && responseBody !== null
+            && "error" in responseBody && typeof responseBody.error === "string") {
+            detail = responseBody.error;
+          }
+        } catch (parseError) {
+          console.error("Could not read the account invitation error response:", parseError);
+        }
+      }
+      notify(`Gagal mendaftarkan akun: ${detail}`, "bad");
+      return;
+    }
+
+    const invitedUser = data?.user as {
+      id: string;
+      email: string;
+      full_name: string;
+      role: Profile["role"];
+      store_id: string | null;
+      must_change_password: boolean;
+    } | undefined;
+    if (!invitedUser) {
+      notify("Undangan dikirim tetapi data akun tidak dikembalikan server.", "bad");
+      return;
+    }
+    setProfiles(rows => [
+      ...rows.filter(row => row.id !== invitedUser.id),
+      { ...invitedUser }
+    ].sort((a, b) => (a.full_name || a.email || "").localeCompare(b.full_name || b.email || "")));
+    setInviteName("");
+    setInviteEmail("");
+    setInviteStoreId("");
+    setInviteRole("staff");
+    notify(`Undangan aktivasi dikirim ke ${invitedUser.email}.`, "good");
+  }
+
+  function updateProfileDraft(id: string, key: "role" | "store_id", value: string) {
+    setProfiles(rows => rows.map(row => row.id === id
+      ? key === "role"
+        ? {
+          ...row,
+          role: value === "super_admin" || value === "tsh" || value === "store_leader" ? value : "staff",
+          store_id: value === "tsh" || value === "super_admin" ? null : row.store_id
+        }
+        : { ...row, store_id: value || null }
+      : row));
+  }
+
+  async function saveProfileAccess(row: Profile) {
+    if (!supabase || profile?.role !== "super_admin") return;
+    if ((row.role === "store_leader" || row.role === "staff") && !row.store_id) {
+      notify("Pilih toko untuk role Store Leader atau Karyawan.", "bad");
+      return;
+    }
+    setBusy(true);
+    const { data, error } = await supabase.from("profiles")
+      .update({ role: row.role, store_id: row.store_id })
+      .eq("id", row.id).select("id,full_name,email,role,store_id,must_change_password").single();
+    setBusy(false);
+    if (error) { notify(`Gagal menyimpan akses pengguna: ${error.message}`, "bad"); return; }
+    setProfiles(rows => rows.map(item => item.id === row.id ? data as Profile : item));
+    if (profile.id === row.id) setProfile(data as Profile);
+    notify(`Hak akses ${row.full_name || row.id} berhasil diperbarui.`, "good");
+  }
+
   if (!hasSupabaseConfig) return (
     <main className="setup"><section className="card setup-card">
       <h1>Konfigurasi Supabase diperlukan</h1>
@@ -302,67 +1146,159 @@ export default function App() {
 
   if (!session) return (
     <main className="auth-page"><section className="auth-card">
+      {forgotPassword ? <>
+        <div className="brand-mark"><PackageSearch size={28} /></div>
+        <h1>Lupa password</h1>
+        <p className="muted">Tautan pemulihan akan dikirim ke email yang terdaftar.</p>
+        <form onSubmit={sendPasswordReset}>
+          <label>Email<input type="email" value={email} onChange={event => setEmail(event.target.value)} required /></label>
+          <button className="btn primary" disabled={busy}>Kirim tautan pemulihan</button>
+        </form>
+        {message.text !== "Siap digunakan." && <div className={`status ${message.type}`}>{message.text}</div>}
+        <button className="link-btn" type="button" onClick={() => { setForgotPassword(false); notify("Siap digunakan."); }}>Kembali ke login</button>
+      </> : <>
+        <div className="brand-mark"><PackageSearch size={28} /></div>
+        <h1>Stock Opname IMEI</h1>
+        <p className="muted">{authMode === "signin" ? "Masuk untuk memulai rekonsiliasi stok." : "Daftar sebagai karyawan. Super Admin perlu menetapkan toko sebelum akun dapat beroperasi."}</p>
+        <form onSubmit={signIn}>
+          {authMode === "signup" && <label>Nama<input value={fullName} onChange={event => setFullName(event.target.value)} required /></label>}
+          <label>Email<input type="email" value={email} onChange={event => setEmail(event.target.value)} required /></label>
+          <label>Password<input type="password" value={password} onChange={event => setPassword(event.target.value)} minLength={6} required /></label>
+          <button className="btn primary" disabled={busy}>{authMode === "signin" ? "Masuk" : "Daftar"}</button>
+        </form>
+        {message.text !== "Siap digunakan." && <div className={`status ${message.type}`}>{message.text}</div>}
+        {authMode === "signin" && <button className="link-btn" type="button" onClick={() => { setForgotPassword(true); notify("Siap digunakan."); }}>Lupa password?</button>}
+        <button className="link-btn" type="button" onClick={() => {
+          setAuthMode(mode => mode === "signin" ? "signup" : "signin");
+          notify("Siap digunakan.");
+        }}>
+          {authMode === "signin" ? "Belum punya akun? Daftar" : "Sudah punya akun? Masuk"}
+        </button>
+      </>}
+    </section><footer className="auth-credit">©2026 | opname | helmialatas</footer></main>
+  );
+
+  if (needsPasswordSetup) return (
+    <main className="auth-page"><section className="auth-card">
       <div className="brand-mark"><PackageSearch size={28} /></div>
-      <h1>Stock Opname IMEI</h1>
-      <p className="muted">Masuk untuk memulai rekonsiliasi stok.</p>
-      <form onSubmit={signIn}>
-        <label>Email<input type="email" value={email} onChange={event => setEmail(event.target.value)} required /></label>
-        <label>Password<input type="password" value={password} onChange={event => setPassword(event.target.value)} required /></label>
-        <button className="btn primary" disabled={busy}>Masuk</button>
+      <h1>Ganti password</h1>
+      <p className="muted">{profile?.must_change_password
+        ? "Password default harus diganti sebelum menggunakan aplikasi."
+        : "Buat password baru untuk menyelesaikan aktivasi atau pemulihan akun."}</p>
+      <form onSubmit={savePasswordChange}>
+        <label>Password baru<input type="password" value={invitePassword} onChange={event => setInvitePassword(event.target.value)} minLength={8} autoComplete="new-password" required /></label>
+        <label>Ulangi password<input type="password" value={invitePasswordConfirm} onChange={event => setInvitePasswordConfirm(event.target.value)} minLength={8} autoComplete="new-password" required /></label>
+        <button className="btn primary" disabled={busy}>Simpan password & lanjut</button>
       </form>
       {message.text !== "Siap digunakan." && <div className={`status ${message.type}`}>{message.text}</div>}
-    </section></main>
+      <button className="link-btn" type="button" onClick={signOut}>Keluar</button>
+    </section><footer className="auth-credit">©2026 | opname | helmialatas</footer></main>
   );
 
   return (
     <>
       <header className="topbar">
         <div className="brand"><div className="brand-mark small-mark"><PackageSearch size={20} /></div><div><strong>STOCK OPNAME IMEI</strong><span>Multi-store inventory control</span></div></div>
-        <div className="user-menu"><UserRound size={16} /><span>{profile?.full_name || session.user.email}</span><button className="icon-btn" title="Keluar" onClick={signOut}><LogOut size={17} /></button></div>
+        <div className="user-menu"><UserRound size={16} /><span>{profile?.full_name || session.user.email}</span>
+          <button className="btn topbar-action" onClick={() => setShowPasswordForm(value => !value)}><KeyRound size={15} /> Ganti password</button>
+          <button className="icon-btn" title="Keluar" onClick={signOut}><LogOut size={17} /></button></div>
       </header>
       <main className="app-shell">
-        <div className="page-title"><div><h1>Stock Opname</h1><p>Scan, rekonsiliasi, dan simpan hasil per toko.</p></div>
-          <div className="role-chip">{profile?.role || "staff"}</div></div>
+        <div className="page-title"><div><h1>{profile?.role === "super_admin" ? "Pemantauan Akun" : profile?.role === "tsh" ? "Pemantauan Toko" : "Stock Opname"}</h1>
+          <p>{profile?.role === "super_admin" ? "Pantau akun online dan aktivitas opname." : profile?.role === "tsh" ? "Pantau status opname dan selisih seluruh toko." : "Scan, rekonsiliasi, dan simpan hasil per toko."}</p></div>
+          <div className="role-chip">{profile?.role === "super_admin" ? "Super Admin" : profile?.role === "tsh" ? "TSH" : profile?.role === "store_leader" ? "Store Leader" : "Karyawan"}</div></div>
 
+        {showPasswordForm && <section className="card password-card">
+          <div className="section-head"><h2>Ganti password</h2><button className="btn alt" onClick={() => setShowPasswordForm(false)}>Tutup</button></div>
+          <form className="password-form" onSubmit={savePasswordChange}>
+            <label>Password saat ini<input type="password" value={currentPassword} onChange={event => setCurrentPassword(event.target.value)} autoComplete="current-password" required /></label>
+            <label>Password baru<input type="password" value={invitePassword} onChange={event => setInvitePassword(event.target.value)} minLength={8} autoComplete="new-password" required /></label>
+            <label>Ulangi password<input type="password" value={invitePasswordConfirm} onChange={event => setInvitePasswordConfirm(event.target.value)} minLength={8} autoComplete="new-password" required /></label>
+            <button className="btn primary" disabled={busy}>Simpan password</button>
+          </form>
+          {message.text !== "Siap digunakan." && <div className={`status ${message.type}`}>{message.text}</div>}
+        </section>}
+
+        {profile?.role === "super_admin" && <section className="card">
+          <div className="section-head"><div><h2>Akun online & sesi aktif</h2><p className="hint">Akun dianggap online jika heartbeat diterima dalam 90 detik terakhir.</p></div>
+            <button className="btn alt" onClick={loadOnlineUsers}>Perbarui</button></div>
+          <div className="stats">
+            <div className="stat"><span>Akun online</span><b>{onlineUsers.length}</b></div>
+            <div className="stat"><span>Sedang melakukan SO</span><b>{onlineUsers.filter(user => user.is_doing_opname).length}</b></div>
+          </div>
+          <div className="table-wrap"><table><thead><tr><th>Nama akun</th><th>Role</th><th>Toko</th><th>Aktivitas</th><th>Terakhir online</th></tr></thead>
+            <tbody>{onlineUsers.map(user => <tr key={user.user_id}><td>{user.full_name || user.email || user.user_id}<small className="sub-cell">{user.email}</small></td>
+              <td>{user.role}</td><td>{user.store_name || "-"}</td><td>{user.is_doing_opname ? `Sedang SO${user.session_name ? `: ${user.session_name}` : ""}` : "Online"}</td>
+              <td>{new Date(user.last_seen).toLocaleString("id-ID")}</td></tr>)}
+              {!onlineUsers.length && <tr><td colSpan={5} className="empty">Belum ada akun yang online.</td></tr>}
+            </tbody></table></div>
+        </section>}
+
+        {profile?.role === "tsh" && <section className="card">
+          <div className="section-head"><div><h2>Status opname seluruh toko</h2><p className="hint">Ringkasan diperbarui otomatis setiap 20 detik.</p></div>
+            <button className="btn alt" onClick={loadStoreOverview}>Perbarui</button></div>
+          <div className="table-wrap"><table><thead><tr><th>Toko</th><th>Status SO</th><th>Sesi</th><th>Stok sistem</th><th>Fisik</th><th>Kurang</th><th>Lebih</th></tr></thead>
+            <tbody>{storeOverview.map(row => <tr key={row.store_id}><td>{row.store_name}</td>
+              <td><span className={`pill ${row.status === "closed" ? "ok" : row.status === "active" ? "missing" : ""}`}>{row.status === "active" ? "Sedang SO" : row.status === "closed" ? "Selesai" : "Belum SO"}</span></td>
+              <td>{row.session_name || "-"}</td><td>{row.total_expected}</td><td>{row.total_found}</td>
+              <td>{row.status === "not_started" ? "-" : row.total_missing}</td><td>{row.status === "not_started" ? "-" : row.total_surplus}</td></tr>)}
+              {!storeOverview.length && <tr><td colSpan={7} className="empty">Belum ada data toko.</td></tr>}
+            </tbody></table></div>
+        </section>}
+
+        {(profile?.role === "store_leader" || profile?.role === "staff") && <>
         <section className="card">
           <h2><Upload size={17} /> 1. Daftar stok sistem</h2>
           <div className="row">
-            <div className="field"><label>Toko</label><select value={storeId} onChange={event => setStoreId(event.target.value)} disabled={!!activeSession}>
+            <div className="field"><label>Toko aktif</label><select value={storeId} onChange={event => setStoreId(event.target.value)} disabled={!!activeSession}>
+              {!storeId && <option value="">Pilih toko yang ditetapkan</option>}
               {stores.map(store => <option key={store.id} value={store.id}>{store.name}</option>)}
             </select></div>
-            <div className="field wide"><label>Upload CSV <span>(IMEI, Brand, Tipe)</span></label><input type="file" accept=".csv,text/csv" onChange={event => event.target.files?.[0] && importCsv(event.target.files[0])} disabled={!!activeSession || busy} /></div>
+            {profile?.role === "store_leader" && <div className="field wide"><label>Upload CSV / Excel <span>(Template opname atau CSV IMEI)</span></label><input type="file" accept=".csv,.xlsx,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" onChange={event => event.target.files?.[0] && importStockFile(event.target.files[0])} disabled={!!activeSession || busy || !storeId} /></div>}
           </div>
-          <p className="hint">Gunakan header IMEI, Brand, dan Tipe. Baris yang memiliki IMEI sama akan digabung.</p>
+          <p className="hint">
+            {profile?.role === "staff"
+              ? "Karyawan dapat melakukan scan dan melihat riwayat sesi pada toko yang ditetapkan."
+              : "Template Excel membaca serial dengan prioritas ManufSerialNumber, SN Fisik, lalu Serial Number. Barang non-IMEI memakai Actual Inventory sebagai stok sistem."}
+          </p>
+          {!storeId && <p className="status bad">Akun belum ditetapkan ke toko. Minta Super Admin memilihkan toko untuk profil Anda.</p>}
         </section>
 
         <section className="card">
           <h2><Store size={17} /> 2. Sesi opname</h2>
           <div className="row">
             <div className="field wide"><label>Nama sesi</label><input value={sessionName} onChange={event => setSessionName(event.target.value)} placeholder="Contoh: Opname akhir bulan" disabled={!!activeSession} /></div>
-            {!activeSession
-              ? <button className="btn primary" onClick={startSession} disabled={!storeId || !stock.length || busy}>Mulai sesi</button>
-              : <button className="btn danger" onClick={finishSession} disabled={busy}>Simpan & tutup sesi</button>}
+            {!activeSession && profile?.role === "store_leader"
+              ? <button className="btn primary" onClick={startSession} disabled={!storeId || (!stock.length && !nonImeiStock.length) || busy}>Mulai sesi</button>
+              : activeSession && activeSession.created_by === session.user.id && profile?.role === "store_leader"
+                ? <button className="btn danger" onClick={finishSession} disabled={busy}>Simpan & tutup sesi</button>
+                : activeSession ? <button className="btn alt" disabled>Sesi aktif — Anda dapat scan</button>
+                  : <button className="btn alt" disabled>Hanya Store Leader dapat memulai sesi</button>}
           </div>
-          <p className="session-state">{activeSession ? `Sesi aktif: ${activeSession.name}` : "Belum ada sesi aktif."}</p>
+          <p className="session-state">{activeSession
+            ? `Sesi aktif: ${activeSession.name} — perangkat lain dapat scan secara realtime.`
+            : "Belum ada sesi aktif."}</p>
         </section>
 
         <div className="stats">
-          <div className="stat"><span>Total stok</span><b>{stock.length}</b></div>
-          <div className="stat"><span>Ditemukan</span><b>{foundCount}</b></div>
-          <div className="stat"><span>Belum</span><b>{stock.length - foundCount}</b></div>
-          <div className="stat"><span>Duplikat</span><b>{duplicates}</b></div>
-          <div className="stat"><span>Progress</span><b>{progress}%</b><div className="progress"><div style={{ width: `${progress}%` }} /></div></div>
+            <button type="button" className="stat stat-button" aria-label={`Tampilkan seluruh ${stock.length} IMEI`} onClick={() => focusStockList("all")}><span>Total IMEI</span><b>{stock.length}</b></button>
+            <button type="button" className="stat stat-button" aria-label={`Tampilkan ${foundCount} IMEI ditemukan`} onClick={() => focusStockList("found")}><span>IMEI ditemukan</span><b>{foundCount}</b></button>
+            <button type="button" className="stat stat-button" aria-label={`Tampilkan ${stock.length - foundCount} IMEI belum ditemukan`} onClick={() => focusStockList("missing")}><span>IMEI belum</span><b>{stock.length - foundCount}</b></button>
+            <button type="button" className="stat stat-button" aria-label={`Tampilkan ${duplicates} scan duplikat`} onClick={focusDuplicateScans}><span>Duplikat</span><b>{duplicates}</b></button>
+            <button type="button" className="stat stat-button" aria-label={`Tampilkan daftar stok dan progress ${progress} persen`} onClick={() => focusStockList("all")}><span>Progress</span><b>{progress}%</b><div className="progress"><div style={{ width: `${progress}%` }} /></div></button>
         </div>
 
         <div className="grid">
-          <section className="card">
-            <h2><ScanLine size={17} /> 3. Scan IMEI</h2>
+            <section className="card" id="scan-log">
+              <div className="section-head"><h2><ScanLine size={17} /> 3. Scan IMEI</h2>
+                {scanEventFilter === "duplicate" && <button className="btn alt" onClick={() => setScanEventFilter("all")}>Hapus filter duplikat</button>}
+              </div>
             <div className="row">
               <button className="btn primary" onClick={startCamera} disabled={!activeSession}><Camera size={16} /> Kamera HP</button>
               <button className="btn alt" onClick={stopCamera}>Matikan kamera</button>
             </div>
             <div id="reader" />
-            <div className={`status ${message.type}`}>{message.text}</div>
+            <div className={`status scan-status ${message.type}`} role="status" aria-live="polite">{message.text}</div>
             <label className="manual-label">Input manual / scanner USB</label>
             <div className="row">
               <div className="field wide"><input ref={inputRef} value={imei} onChange={event => setImei(event.target.value)}
@@ -371,9 +1307,15 @@ export default function App() {
               <button className="btn primary" onClick={() => { recordScan(imei, "Manual / USB"); setImei(""); }} disabled={!activeSession}>Cek IMEI</button>
             </div>
             <p className="hint">IMEI ganda dan IMEI yang tidak ada dalam daftar stok akan ditandai sebagai selisih.</p>
+            <div className="table-wrap scan-log"><table><thead><tr><th>Waktu</th><th>IMEI</th><th>Hasil</th><th>Karyawan</th></tr></thead>
+              <tbody>{filteredScanEvents.map(event => <tr key={event.id}><td>{new Date(event.scanned_at).toLocaleTimeString("id-ID")}</td><td className="mono">{event.imei}</td>
+                <td><span className={`pill ${event.result === "found" ? "ok" : "missing"}`}>{event.result === "found" ? "Terdaftar" : event.result === "duplicate" ? "Duplikat" : "Tidak terdaftar"}</span></td>
+                <td>{event.scanned_by_name || "Karyawan"}</td></tr>)}
+                {!filteredScanEvents.length && <tr><td colSpan={4} className="empty">{scanEventFilter === "duplicate" ? "Tidak ada scan duplikat pada sesi ini." : "Log scan sesi ini tampil di sini secara realtime."}</td></tr>}
+              </tbody></table></div>
           </section>
 
-          <section className="card">
+          <section className="card" id="imei-list">
             <div className="section-head"><h2>4. Daftar IMEI</h2><button className="btn alt" onClick={exportResult} disabled={!stock.length}><Download size={15} /> Hasil CSV</button></div>
             <div className="row filter-row">
               <select value={filter} onChange={event => setFilter(event.target.value)}><option value="all">Semua</option><option value="found">Ditemukan</option><option value="missing">Belum ditemukan</option></select>
@@ -389,12 +1331,108 @@ export default function App() {
         </div>
 
         <section className="card">
+          <div className="section-head"><div><h2>5. Opname non-IMEI</h2><p className="hint">Hitung jumlah fisik per material. Stok sistem diambil dari kolom Actual Inventory.</p></div></div>
+          <div className="stats">
+            <div className="stat"><span>Jumlah sistem</span><b>{nonImeiTotals.expected}</b></div>
+            <div className="stat"><span>Jumlah fisik tercatat</span><b>{nonImeiTotals.counted}</b></div>
+            <div className="stat"><span>Material dihitung</span><b>{nonImeiTotals.countedItems}/{nonImeiStock.length}</b></div>
+            <div className="stat"><span>Kurang / lebih</span><b>{nonImeiTotals.missing} / {nonImeiTotals.surplus}</b></div>
+          </div>
+          <div className="table-wrap"><table><thead><tr><th>Material</th><th>Deskripsi</th><th>Stok sistem</th><th>Hitungan fisik</th><th>Selisih fisik - sistem</th><th>Petugas</th><th>Aksi</th></tr></thead>
+            <tbody>{nonImeiStock.map(row => {
+              const difference = row.counted_quantity === null ? null : row.counted_quantity - row.expected_quantity;
+              return <tr key={row.material}>
+                <td className="mono"><strong>{row.material}</strong></td><td>{row.description}</td><td>{row.expected_quantity}</td>
+                <td><input aria-label={`Hitungan fisik ${row.material}`} type="number" min="0" step="any"
+                  value={nonImeiDrafts[row.material] ?? (row.counted_quantity === null ? "" : String(row.counted_quantity))}
+                  onChange={event => setNonImeiDrafts(drafts => ({ ...drafts, [row.material]: event.target.value }))}
+                  disabled={!activeSession || busy} placeholder="Belum dihitung" /></td>
+                <td>{difference === null ? "Belum dihitung" : difference}</td><td>{row.counted_by_name || "-"}</td>
+                <td><button className="btn alt" onClick={() => saveNonImeiCount(row.material)} disabled={!activeSession || busy || !nonImeiDrafts[row.material]?.trim()}>
+                  Simpan hitungan
+                </button></td>
+              </tr>;
+            })}
+              {!nonImeiStock.length && <tr><td colSpan={7} className="empty">Belum ada master data barang non-IMEI untuk toko ini.</td></tr>}
+            </tbody></table></div>
+          {!activeSession && !!nonImeiStock.length && <p className="hint">Mulai sesi opname untuk memasukkan jumlah fisik.</p>}
+        </section>
+
+        <section className="card">
           <h2>Riwayat sesi toko</h2>
           <div className="table-wrap"><table><thead><tr><th>Tanggal</th><th>Nama sesi</th><th>Status</th><th>Selesai</th></tr></thead>
             <tbody>{history.map(row => <tr key={row.id}><td>{new Date(row.started_at).toLocaleString("id-ID")}</td><td>{row.name}</td><td>{row.status}</td><td>{row.ended_at ? new Date(row.ended_at).toLocaleString("id-ID") : "-"}</td></tr>)}
               {!history.length && <tr><td colSpan={4} className="empty">Belum ada riwayat.</td></tr>}
             </tbody></table></div>
         </section>
+
+        {profile?.role === "store_leader" && <section className="card">
+          <div className="section-head"><div><h2>5. Berita acara & hasil SO</h2><p className="hint">Unduh workbook Excel dengan sheet Master Data, Hasil SO, dan Berita Acara.</p></div></div>
+          <div className="row">
+            <div className="field wide"><label>Sesi selesai</label><select value={exportSessionId} onChange={event => setExportSessionId(event.target.value)}>
+              <option value="">Pilih sesi</option>{history.filter(row => row.status === "closed").map(row => <option key={row.id} value={row.id}>
+                {row.name} — {new Date(row.started_at).toLocaleDateString("id-ID")}
+              </option>)}
+            </select></div>
+            <div className="field"><label>Nama saksi / mengetahui</label><input value={minutesWitness} onChange={event => setMinutesWitness(event.target.value)} placeholder="Nama saksi" /></div>
+            <div className="field wide"><label>Catatan berita acara</label><input value={minutesNotes} onChange={event => setMinutesNotes(event.target.value)} placeholder="Catatan hasil pemeriksaan" /></div>
+            <button className="btn primary" onClick={exportOpnameWorkbook} disabled={busy || !history.some(row => row.id === exportSessionId && row.status === "closed")}>
+              <Download size={15} /> Unduh Excel 3 sheet
+            </button>
+          </div>
+        </section>}
+        </>}
+
+        {profile?.role === "super_admin" && <section className="card">
+          <h2>Pengelolaan toko dan pengguna</h2>
+          <form className="row admin-form" onSubmit={createStore}>
+            <div className="field"><label>Kode toko baru</label><input value={newStoreId} onChange={event => setNewStoreId(event.target.value)} placeholder="BDG001" required /></div>
+            <div className="field wide"><label>Nama toko</label><input value={newStoreName} onChange={event => setNewStoreName(event.target.value)} placeholder="Toko Bandung 001" required /></div>
+            <button className="btn primary" disabled={busy}>Tambah toko</button>
+          </form>
+          <h3>Daftarkan akun Stock Opname</h3>
+          <p className="hint">Super Admin mengirim undangan aktivasi email dan menetapkan role sebelum akun dapat masuk.</p>
+          <form className="row admin-form" onSubmit={inviteAccount}>
+            <div className="field"><label>Nama akun</label><input value={inviteName} onChange={event => setInviteName(event.target.value)} autoComplete="name" required /></div>
+            <div className="field"><label>Email akun</label><input type="email" value={inviteEmail} onChange={event => setInviteEmail(event.target.value)} autoComplete="email" required /></div>
+            <div className="field"><label>Toko</label><select value={inviteStoreId} onChange={event => setInviteStoreId(event.target.value)} required={inviteRole !== "tsh"} disabled={inviteRole === "tsh"}>
+              <option value="">Pilih toko</option>{stores.map(store => <option key={store.id} value={store.id}>{store.name}</option>)}
+            </select></div>
+            <div className="field"><label>Role</label><select value={inviteRole} onChange={event => {
+              const value = event.target.value;
+              if (value !== "tsh" && value !== "store_leader" && value !== "staff") return;
+              setInviteRole(value);
+              if (value === "tsh") setInviteStoreId("");
+            }}>
+              <option value="tsh">TSH</option><option value="store_leader">Store Leader</option><option value="staff">Karyawan</option>
+            </select></div>
+            <button className="btn primary" disabled={busy || (inviteRole !== "tsh" && !stores.length)}>Kirim undangan</button>
+          </form>
+          <h3>Impor akun dari Template_Akun.xlsx</h3>
+          <p className="hint">Pilih file .xlsx dengan sheet DAFTAR AKUN. Password default dipakai sekali dan wajib diganti saat login pertama; password tidak ditampilkan kembali.</p>
+          <div className="field admin-form"><label>Template akun Excel</label><input type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            onChange={event => {
+              const file = event.target.files?.[0];
+              if (file) void importAccountsFile(file);
+              event.currentTarget.value = "";
+            }} disabled={busy} /></div>
+          {!!accountImportFailures.length && <div className="table-wrap account-failures">
+            <table><thead><tr><th>Baris</th><th>Email</th><th>Hasil</th></tr></thead><tbody>
+              {accountImportFailures.map((failure, index) => <tr key={`${failure.row_number}-${index}`}>
+                <td>{failure.row_number}</td><td>{failure.email || "-"}</td><td>{failure.message}</td>
+              </tr>)}
+            </tbody></table>
+          </div>}
+          <div className="table-wrap"><table><thead><tr><th>Nama / ID akun</th><th>Role</th><th>Toko</th><th>Aksi</th></tr></thead>
+            <tbody>{profiles.map(row => <tr key={row.id}><td>{row.full_name || row.email || row.id}<small className="sub-cell">{row.email || row.id}</small></td>
+              <td><select value={row.role} onChange={event => updateProfileDraft(row.id, "role", event.target.value)} disabled={row.id === profile.id}>
+                <option value="staff">Karyawan</option><option value="store_leader">Store Leader</option><option value="tsh">TSH</option><option value="super_admin">Super Admin</option></select></td>
+              <td><select value={row.store_id || ""} onChange={event => updateProfileDraft(row.id, "store_id", event.target.value)} disabled={row.id === profile.id || row.role === "tsh" || row.role === "super_admin"}>
+                <option value="">Tidak ditetapkan</option>{stores.map(store => <option key={store.id} value={store.id}>{store.name}</option>)}</select></td>
+              <td><button className="btn alt" onClick={() => saveProfileAccess(row)} disabled={busy || row.id === profile.id}>Simpan akses</button></td></tr>)}
+              {!profiles.length && <tr><td colSpan={4} className="empty">Belum ada profil pengguna.</td></tr>}
+            </tbody></table></div>
+        </section>}
       </main>
     </>
   );

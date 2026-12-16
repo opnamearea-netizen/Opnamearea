@@ -1,0 +1,48 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { parseImeiMaster, parseNonImeiMaster } from "../src/lib/stockImport.ts";
+
+test("IMEI serial falls back in the configured column priority and skips rows with no reference", () => {
+  const parsed = parseImeiMaster([
+    ["ManufSerialNumber", "SN Fisik", "Serial Number", "Brand Name", "Article Description"],
+    ["MANUF/12345", "FISIK/12345", "SERIAL*12345", "Brand A", "Item A"],
+    ["", "FISIK23456", "SERIAL23456", "Brand B", "Item B"],
+    ["", "", "SERIAL34567", "Brand C", "Item C"],
+    ["", "", "", "Brand D", "Item without serial"],
+    ["", "", "", "", ""]
+  ]);
+
+  assert.deepEqual(parsed.items.map(item => item.imei), ["MANUF/12345", "FISIK23456", "SERIAL34567"]);
+  assert.equal(parsed.rowsWithoutSerial, 1);
+});
+
+test("non-IMEI materials use Actual Inventory and aggregate duplicate materials", () => {
+  const parsed = parseNonImeiMaster([
+    ["Material", "Material description", "Unrestricted", "Actual Inventory"],
+    ["MAT-01", "Widget", 3, 5],
+    ["MAT-01", "", 2, 4],
+    ["MAT-02", "Cable", 1, ""],
+    ["", "", 0, 9]
+  ]);
+
+  assert.deepEqual(parsed, [
+    { material: "MAT-01", description: "Widget", expected_quantity: 9 },
+    { material: "MAT-02", description: "Cable", expected_quantity: 0 }
+  ]);
+});
+
+test("template sheets with headers but no rows are valid for one-type-only inventory", () => {
+  assert.deepEqual(parseImeiMaster([
+    ["ManufSerialNumber", "SN Fisik", "Serial Number"]
+  ]), { items: [], rowsWithoutSerial: 0 });
+  assert.deepEqual(parseNonImeiMaster([
+    ["Material", "Material description", "Actual Inventory"]
+  ]), []);
+});
+
+test("non-IMEI import rejects invalid quantities", () => {
+  assert.throws(() => parseNonImeiMaster([
+    ["Material", "Material description", "Actual Inventory"],
+    ["MAT-01", "Widget", -1]
+  ]), /nol atau lebih/);
+});
