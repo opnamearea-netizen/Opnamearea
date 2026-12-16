@@ -136,8 +136,6 @@ export default function App() {
   const [storeId, setStoreId] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-  const [fullName, setFullName] = useState("");
-  const [authMode, setAuthMode] = useState<"signin" | "signup">("signin");
   const [needsPasswordSetup, setNeedsPasswordSetup] = useState(isPasswordSetupRedirect);
   const [forgotPassword, setForgotPassword] = useState(false);
   const [showPasswordForm, setShowPasswordForm] = useState(false);
@@ -519,18 +517,8 @@ export default function App() {
     event.preventDefault();
     if (!supabase) return;
     setBusy(true);
-    if (authMode === "signup") {
-      const { error } = await supabase.auth.signUp({
-        email,
-        password,
-        options: { data: { full_name: fullName.trim() } }
-      });
-      if (error) notify(error.message, "bad");
-      else notify("Pendaftaran diterima. Akun baru berstatus karyawan dan perlu ditetapkan ke toko oleh Super Admin.", "good");
-    } else {
-      const { error } = await supabase.auth.signInWithPassword({ email, password });
-      if (error) notify(error.message, "bad");
-    }
+    const { error } = await supabase.auth.signInWithPassword({ email, password });
+    if (error) notify(error.message, "bad");
     setBusy(false);
   }
 
@@ -1159,21 +1147,14 @@ export default function App() {
       </> : <>
         <div className="brand-mark"><PackageSearch size={28} /></div>
         <h1>Stock Opname IMEI</h1>
-        <p className="muted">{authMode === "signin" ? "Masuk untuk memulai rekonsiliasi stok." : "Daftar sebagai karyawan. Super Admin perlu menetapkan toko sebelum akun dapat beroperasi."}</p>
+        <p className="muted">Masuk untuk memulai rekonsiliasi stok.</p>
         <form onSubmit={signIn}>
-          {authMode === "signup" && <label>Nama<input value={fullName} onChange={event => setFullName(event.target.value)} required /></label>}
           <label>Email<input type="email" value={email} onChange={event => setEmail(event.target.value)} required /></label>
           <label>Password<input type="password" value={password} onChange={event => setPassword(event.target.value)} minLength={6} required /></label>
-          <button className="btn primary" disabled={busy}>{authMode === "signin" ? "Masuk" : "Daftar"}</button>
+          <button className="btn primary" disabled={busy}>Masuk</button>
         </form>
         {message.text !== "Siap digunakan." && <div className={`status ${message.type}`}>{message.text}</div>}
-        {authMode === "signin" && <button className="link-btn" type="button" onClick={() => { setForgotPassword(true); notify("Siap digunakan."); }}>Lupa password?</button>}
-        <button className="link-btn" type="button" onClick={() => {
-          setAuthMode(mode => mode === "signin" ? "signup" : "signin");
-          notify("Siap digunakan.");
-        }}>
-          {authMode === "signin" ? "Belum punya akun? Daftar" : "Sudah punya akun? Masuk"}
-        </button>
+        <button className="link-btn" type="button" onClick={() => { setForgotPassword(true); notify("Siap digunakan."); }}>Lupa password?</button>
       </>}
     </section><footer className="auth-credit">©2026 | opname | helmialatas</footer></main>
   );

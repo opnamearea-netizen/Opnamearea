@@ -28,7 +28,7 @@ Project Supabase yang digunakan: `dlignzoahzlpudncotex`.
 2. Salin `.env.example` menjadi `.env`.
 3. Ambil anon/publishable key dari Project Settings → API Keys, lalu isi `VITE_SUPABASE_ANON_KEY`.
 4. Jangan gunakan `service_role` key di aplikasi browser.
-5. Akun dapat mendaftar dari halaman login. Akun baru otomatis ber-role `staff` tanpa toko. Super Admin memilihkan toko dan role pada bagian Pengelolaan toko dan pengguna. Script migrasi menetapkan `opnamearea@gmail.com` sebagai `super_admin`.
+5. Hanya Super Admin yang mendaftarkan akun melalui bagian Pengelolaan toko dan pengguna (undangan email atau impor template). Script migrasi menetapkan `opnamearea@gmail.com` sebagai `super_admin`.
 6. Deploy Supabase Edge Function untuk undangan dan impor akun:
 
    ```bash
@@ -37,6 +37,7 @@ Project Supabase yang digunakan: `dlignzoahzlpudncotex`.
    ```
 
    Function memeriksa JWT dan role Super Admin di server; `SUPABASE_SERVICE_ROLE_KEY` hanya digunakan di lingkungan Edge Function, tidak pernah dimasukkan ke aplikasi web. Pastikan URL situs tercantum di Supabase Authentication → URL Configuration sebagai Site URL dan Redirect URL untuk aktivasi maupun pemulihan password. Untuk domain tambahan, atur secret `APP_ALLOWED_ORIGINS` sebagai daftar origin dipisahkan koma dan `APP_SITE_URL` sebagai alamat tujuan aktivasi.
+7. Untuk menutup pendaftaran langsung lewat Supabase Auth API, buka Authentication → Settings → User Signups dan matikan **Enable new user signups**. Pendaftaran melalui fungsi admin tetap tersedia.
 
 File `.env` tidak boleh dimasukkan ke Git. Deploy juga memerlukan `VITE_SUPABASE_URL` dan `VITE_SUPABASE_ANON_KEY` sebagai environment variables.
 
@@ -45,7 +46,8 @@ File `.env` tidak boleh dimasukkan ke Git. Deploy juga memerlukan `VITE_SUPABASE
 - **TSH:** melihat status opname, stok sistem, hasil fisik, dan selisih untuk seluruh toko melalui ringkasan database.
 - **Store Leader:** mengelola stok sistem toko, memulai/menutup sesi, scan, melihat riwayat, dan mengunduh hasil serta berita acara.
 - **Karyawan:** scan dan melihat progres/riwayat sesi pada toko yang ditetapkan.
-- Akun yang baru mendaftar belum bisa menggunakan data toko sampai Super Admin menetapkan tokonya.
+- Akun yang belum ditetapkan ke toko belum bisa menggunakan data toko.
+- Pendaftaran mandiri dari halaman login dinonaktifkan; hanya Super Admin yang dapat membuat akun.
 - Pendaftaran akun oleh Super Admin mengirim undangan aktivasi email untuk role TSH, Store Leader, atau Karyawan.
 - Saat mengimpor template akun, kolom wajib adalah `NAMA`, `EMAIL`, `PASSWORD DEFAULT`, dan `ROLE`. Role yang diterima: TSH, Store Leader, dan Karyawan/Staff. Store Leader dan Karyawan harus cocok dengan `CODE_STORE` atau `STORE_NAME` pada toko yang sudah dibuat. Password default minimal 6 karakter; simpan sebagai teks jika perlu mempertahankan nol di depan.
 - Untuk `.xlsx`, isi kolom IMEI sebagai teks agar Excel tidak membulatkan digit IMEI yang panjang.
