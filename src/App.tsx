@@ -24,7 +24,19 @@ type NonImeiStockRow = {
   counted_by_name: string | null;
   counted_at: string | null;
 };
-type SessionRow = { id: string; name: string; store_id: string; created_by: string; started_at: string; ended_at: string | null; status: "active" | "closed" };
+type SessionRow = {
+  id: string;
+  name: string;
+  store_id: string;
+  created_by: string;
+  started_at: string;
+  ended_at: string | null;
+  status: "active" | "closed";
+  total_expected: number;
+  total_found: number;
+  uncounted_non_imei?: number;
+  missing_non_imei?: number;
+};
 type ScanEvent = { id: string; imei: string; result: "found" | "duplicate" | "unlisted"; method: string | null; scanned_at: string; scanned_by_name: string | null };
 type OnlineUser = { user_id: string; full_name: string | null; email: string | null; role: UserRole; store_name: string | null; session_name: string | null; last_seen: string; is_doing_opname: boolean };
 type StoreOverview = { store_id: string; store_name: string; session_name: string | null; status: "active" | "closed" | "not_started"; started_at: string | null; ended_at: string | null; total_expected: number; total_found: number; total_missing: number; total_surplus: number };
@@ -150,6 +162,10 @@ export default function App() {
   const [scanEventFilter, setScanEventFilter] = useState<"all" | "duplicate">("all");
   const [search, setSearch] = useState("");
   const [history, setHistory] = useState<SessionRow[]>([]);
+  const [adminSessionHistory, setAdminSessionHistory] = useState<SessionRow[]>([]);
+  const [selectedHistoryAccountId, setSelectedHistoryAccountId] = useState<string | null>(null);
+  const [selectedAccountSessions, setSelectedAccountSessions] = useState<SessionRow[]>([]);
+  const [accountHistoryLoading, setAccountHistoryLoading] = useState(false);
   const [scanEvents, setScanEvents] = useState<ScanEvent[]>([]);
   const [onlineUsers, setOnlineUsers] = useState<OnlineUser[]>([]);
   const [storeOverview, setStoreOverview] = useState<StoreOverview[]>([]);
@@ -169,6 +185,7 @@ export default function App() {
   const scannerRef = useRef<Html5Qrcode | null>(null);
   const recentCameraScans = useRef(new Map<string, number>());
   const inputRef = useRef<HTMLInputElement>(null);
+  const accountHistoryRequest = useRef(0);
 
   const notify = (text: string, type = "neutral") => setMessage({ text, type });
 
@@ -268,11 +285,89 @@ export default function App() {
       .from("opname_sessions").select("*").eq("store_id", selectedStore).order("started_at", { ascending: false }).limit(50);
     if (error) { notify(`Gagal memuat riwayat sesi: ${error.message}`, "bad"); return; }
     const sessions = (data ?? []) as SessionRow[];
-    setHistory(sessions);
-    setExportSessionId(current => sessions.some(row => row.id === current && row.status === "closed")
+    const sessionIds = sessions.map(row => row.id);
+    const nonImeiSummary = new Map<string, { uncounted: number; missing: number }>();
+    if (sessionIds.length) {
+      const { data: nonImeiItems, error: nonImeiError } = await supabase
+        .from("session_non_imei_stock_items")
+        .select("session_id,expected_quantity,counted_quantity")
+        .in("session_id", sessionIds);
+      if (nonImeiError) { notify(`Gagal memuat kekurangan riwayat SO: ${nonImeiError.message}`, "bad"); return; }
+      for (const item of nonImeiItems ?? []) {
+        const summary = nonImeiSummary.get(item.session_id) ?? { uncounted: 0, missing: 0 };
+        if (item.counted_quantity === null) summary.uncounted += 1;
+        else summary.missing += Math.max(Number(item.expected_quantity) - Number(item.counted_quantity), 0);
+        nonImeiSummary.set(item.session_id, summary);
+      }
+    }
+    const summarizedSessions = sessions.map(row => ({
+      ...row,
+      uncounted_non_imei: nonImeiSummary.get(row.id)?.uncounted ?? 0,
+      missing_non_imei: nonImeiSummary.get(row.id)?.missing ?? 0
+    }));
+    setHistory(summarizedSessions);
+    setExportSessionId(current => summarizedSessions.some(row => row.id === current && row.status === "closed")
       ? current
-      : sessions.find(row => row.status === "closed")?.id || "");
+      : summarizedSessions.find(row => row.status === "closed")?.id || "");
   };
+
+  const loadAdminSessionHistory = async () => {
+    if (!supabase || profile?.role !== "super_admin") return;
+    const { data, error } = await supabase.from("opname_sessions")
+      .select("*").order("started_at", { ascending: false }).limit(1000);
+    if (error) { notify(`Gagal memuat riwayat sesi seluruh toko: ${error.message}`, "bad"); return; }
+    setAdminSessionHistory((data ?? []) as SessionRow[]);
+  };
+
+  async function showAccountHistory(accountId: string) {
+    if (!supabase || profile?.role !== "super_admin") return;
+    if (selectedHistoryAccountId === accountId) {
+      accountHistoryRequest.current += 1;
+      setSelectedHistoryAccountId(null);
+      setSelectedAccountSessions([]);
+      setAccountHistoryLoading(false);
+      return;
+    }
+
+    const requestId = ++accountHistoryRequest.current;
+    setSelectedHistoryAccountId(accountId);
+    setSelectedAccountSessions([]);
+    setAccountHistoryLoading(true);
+    const [createdSessions, scanEventsForAccount, nonImeiCountsForAccount] = await Promise.all([
+      supabase.from("opname_sessions").select("id").eq("created_by", accountId),
+      supabase.from("scan_events").select("session_id").eq("scanned_by", accountId),
+      supabase.from("session_non_imei_stock_items").select("session_id").eq("counted_by", accountId)
+    ]);
+    if (accountHistoryRequest.current !== requestId) return;
+    const queryError = createdSessions.error || scanEventsForAccount.error || nonImeiCountsForAccount.error;
+    if (queryError) {
+      setAccountHistoryLoading(false);
+      notify(`Gagal memuat riwayat akun: ${queryError.message}`, "bad");
+      return;
+    }
+
+    const sessionIds = new Set<string>();
+    createdSessions.data?.forEach(row => sessionIds.add(row.id));
+    scanEventsForAccount.data?.forEach(row => sessionIds.add(row.session_id));
+    nonImeiCountsForAccount.data?.forEach(row => sessionIds.add(row.session_id));
+    if (!sessionIds.size) {
+      setAccountHistoryLoading(false);
+      window.requestAnimationFrame(() => {
+        document.getElementById("account-session-history")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      });
+      return;
+    }
+
+    const { data, error } = await supabase.from("opname_sessions").select("*")
+      .in("id", [...sessionIds]).order("started_at", { ascending: false }).limit(1000);
+    if (accountHistoryRequest.current !== requestId) return;
+    setAccountHistoryLoading(false);
+    if (error) { notify(`Gagal memuat sesi akun: ${error.message}`, "bad"); return; }
+    setSelectedAccountSessions((data ?? []) as SessionRow[]);
+    window.requestAnimationFrame(() => {
+      document.getElementById("account-session-history")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    });
+  }
 
   useEffect(() => {
     if (!storeId) return;
@@ -304,8 +399,23 @@ export default function App() {
           setActiveSession(updatedSession);
           void loadStock(storeId, updatedSession.id);
           void loadNonImeiStock(storeId, updatedSession.id);
+        } else if (payload.eventType === "UPDATE" && updatedSession.status === "active") {
+          setActiveSession(updatedSession);
+          void loadStock(storeId, updatedSession.id);
+          void loadNonImeiStock(storeId, updatedSession.id);
+          void loadHistory(storeId);
         } else if (payload.eventType === "UPDATE" && updatedSession.status === "closed") {
+          void stopCamera();
           setActiveSession(current => current?.id === updatedSession.id ? null : current);
+          void loadHistory(storeId);
+        } else if (payload.eventType === "DELETE") {
+          const deletedSession = payload.old as { id?: string };
+          if (activeSession?.id === deletedSession.id) {
+            void stopCamera();
+            setActiveSession(null);
+            void loadStock(storeId);
+            void loadNonImeiStock(storeId);
+          }
           void loadHistory(storeId);
         }
       })
@@ -315,7 +425,7 @@ export default function App() {
         }
       });
     return () => { void client.removeChannel(channel); };
-  }, [storeId]);
+  }, [storeId, activeSession?.id]);
 
   const applyScanEvent = useCallback((event: ScanEvent) => {
     if (!event.id || scanEventIds.current.has(event.id)) return;
@@ -449,6 +559,7 @@ export default function App() {
     if (profile.role === "super_admin") {
       loadProfiles();
       loadOnlineUsers();
+      loadAdminSessionHistory();
     }
     if (profile.role === "tsh") loadStoreOverview();
   }, [profile]);
@@ -774,6 +885,35 @@ export default function App() {
     setActiveSession(null);
     await loadHistory(storeId);
     notify("Sesi opname disimpan dan ditutup.", "good");
+  }
+
+  async function resumeSession(row: SessionRow) {
+    if (!supabase || profile?.role !== "store_leader" || activeSession) return;
+    setBusy(true);
+    const { data, error } = await supabase.rpc("resume_opname_session", { p_session_id: row.id });
+    setBusy(false);
+    if (error) { notify(`Gagal melanjutkan sesi: ${error.message}`, "bad"); return; }
+    const resumedSession = (data?.[0] ?? null) as SessionRow | null;
+    if (!resumedSession) { notify("Database tidak mengembalikan sesi yang dilanjutkan.", "bad"); return; }
+    await loadStock(row.store_id, resumedSession.id);
+    await loadNonImeiStock(row.store_id, resumedSession.id);
+    setSessionName(resumedSession.name);
+    setActiveSession(resumedSession);
+    await loadHistory(row.store_id);
+    notify(`Sesi ${resumedSession.name} dilanjutkan. Hasil scan sebelumnya tetap tersimpan.`, "good");
+  }
+
+  async function deleteOpnameSession(row: SessionRow) {
+    if (!supabase || profile?.role !== "super_admin") return;
+    const storeName = stores.find(store => store.id === row.store_id)?.name || row.store_id;
+    if (!window.confirm(`Hapus sesi "${row.name}" di ${storeName}? Semua hasil dan riwayat scan sesi ini akan dihapus permanen.`)) return;
+    setBusy(true);
+    const { error } = await supabase.rpc("delete_opname_session", { p_session_id: row.id });
+    setBusy(false);
+    if (error) { notify(`Gagal menghapus sesi: ${error.message}`, "bad"); return; }
+    setAdminSessionHistory(rows => rows.filter(item => item.id !== row.id));
+    setSelectedAccountSessions(rows => rows.filter(item => item.id !== row.id));
+    notify(`Sesi "${row.name}" dan seluruh data terkait berhasil dihapus.`, "good");
   }
 
   async function recordScan(raw: string, method: string) {
@@ -1257,10 +1397,35 @@ export default function App() {
             <div className="stat"><span>Sedang melakukan SO</span><b>{onlineUsers.filter(user => user.is_doing_opname).length}</b></div>
           </div>
           <div className="table-wrap"><table><thead><tr><th>Nama akun</th><th>Role</th><th>Toko</th><th>Aktivitas</th><th>Terakhir online</th></tr></thead>
-            <tbody>{onlineUsers.map(user => <tr key={user.user_id}><td>{user.full_name || user.email || user.user_id}<small className="sub-cell">{user.email}</small></td>
+            <tbody>{onlineUsers.map(user => <tr key={user.user_id}><td>
+              <button type="button" className="link-btn account-name-link" onClick={() => void showAccountHistory(user.user_id)}>
+                {user.full_name || user.email || user.user_id}
+              </button><small className="sub-cell">{user.email}</small></td>
               <td>{user.role}</td><td>{user.store_name || "-"}</td><td>{user.is_doing_opname ? `Sedang SO${user.session_name ? `: ${user.session_name}` : ""}` : "Online"}</td>
               <td>{new Date(user.last_seen).toLocaleString("id-ID")}</td></tr>)}
               {!onlineUsers.length && <tr><td colSpan={5} className="empty">Belum ada akun yang online.</td></tr>}
+            </tbody></table></div>
+        </section>}
+
+        {profile?.role === "super_admin" && <section className="card">
+          <div className="section-head"><div><h2>Riwayat SO semua toko</h2>
+            <p className="hint">Data sesi dimulai otomatis dihapus setelah 1 bulan. File Excel yang sudah diunduh tersimpan di perangkat pengguna dan tidak dapat dihapus dari sini.</p></div>
+            <button className="btn alt" onClick={loadAdminSessionHistory}>Perbarui</button></div>
+          <div className="table-wrap"><table><thead><tr><th>Tanggal mulai</th><th>Toko</th><th>Sesi</th><th>Status</th><th>Stok IMEI</th><th>Dibuat oleh</th><th>Aksi</th></tr></thead>
+            <tbody>{adminSessionHistory.map(row => <tr key={row.id}>
+              <td>{new Date(row.started_at).toLocaleString("id-ID")}</td>
+              <td>{stores.find(store => store.id === row.store_id)?.name || row.store_id}</td>
+              <td>{row.name}</td>
+              <td><span className={`pill ${row.status === "closed" ? "ok" : "missing"}`}>{row.status === "closed" ? "Riwayat" : "Aktif"}</span></td>
+              <td>{row.status === "active"
+                ? "Progress tersedia setelah sesi ditutup"
+                : `${Math.max(row.total_expected - row.total_found, 0)} belum ditemukan (${row.total_found}/${row.total_expected})`}</td>
+              <td>{profiles.find(account => account.id === row.created_by)?.full_name
+                || profiles.find(account => account.id === row.created_by)?.email
+                || row.created_by}</td>
+              <td><button className="btn danger" onClick={() => deleteOpnameSession(row)} disabled={busy}>Hapus sesi</button></td>
+            </tr>)}
+              {!adminSessionHistory.length && <tr><td colSpan={7} className="empty">Belum ada riwayat sesi opname.</td></tr>}
             </tbody></table></div>
         </section>}
 
@@ -1400,9 +1565,24 @@ export default function App() {
 
         <section className="card">
           <h2>Riwayat sesi toko</h2>
-          <div className="table-wrap"><table><thead><tr><th>Tanggal</th><th>Nama sesi</th><th>Status</th><th>Selesai</th></tr></thead>
-            <tbody>{history.map(row => <tr key={row.id}><td>{new Date(row.started_at).toLocaleString("id-ID")}</td><td>{row.name}</td><td>{row.status}</td><td>{row.ended_at ? new Date(row.ended_at).toLocaleString("id-ID") : "-"}</td></tr>)}
-              {!history.length && <tr><td colSpan={4} className="empty">Belum ada riwayat.</td></tr>}
+          <div className="table-wrap"><table><thead><tr><th>Tanggal</th><th>Nama sesi</th><th>Status</th><th>Kekurangan</th><th>Selesai</th><th>Aksi</th></tr></thead>
+            <tbody>{history.map(row => {
+              const missingImei = activeSession?.id === row.id
+                ? Math.max(stock.length - foundCount, 0)
+                : Math.max(row.total_expected - row.total_found, 0);
+              const canResume = row.status === "closed"
+                && (missingImei > 0 || (row.uncounted_non_imei ?? 0) > 0 || (row.missing_non_imei ?? 0) > 0);
+              return <tr key={row.id}>
+                <td>{new Date(row.started_at).toLocaleString("id-ID")}</td><td>{row.name}</td>
+                <td>{row.status === "active" ? "Sedang berjalan" : "Riwayat"}</td>
+                <td>{`IMEI belum ditemukan: ${missingImei}; barang non-IMEI belum dihitung: ${row.uncounted_non_imei ?? 0}; kekurangan non-IMEI: ${row.missing_non_imei ?? 0}`}</td>
+                <td>{row.ended_at ? new Date(row.ended_at).toLocaleString("id-ID") : "-"}</td>
+                <td>{canResume && profile?.role === "store_leader"
+                  ? <button className="btn primary" onClick={() => resumeSession(row)} disabled={busy || !!activeSession}>Lanjutkan sesi</button>
+                  : "-"}</td>
+              </tr>;
+            })}
+              {!history.length && <tr><td colSpan={6} className="empty">Belum ada riwayat.</td></tr>}
             </tbody></table></div>
         </section>
 
@@ -1469,7 +1649,10 @@ export default function App() {
           </div>}
           {message.text !== "Siap digunakan." && <div className={`status ${message.type}`} role="status" aria-live="polite">{message.text}</div>}
           <div className="table-wrap"><table><thead><tr><th>Nama / ID akun</th><th>Role</th><th>Toko</th><th>Aksi</th></tr></thead>
-            <tbody>{profiles.map(row => <tr key={row.id}><td>{row.full_name || row.email || row.id}<small className="sub-cell">{row.email || row.id}</small></td>
+            <tbody>{profiles.map(row => <tr key={row.id}><td>
+              <button type="button" className="link-btn account-name-link" onClick={() => void showAccountHistory(row.id)}>
+                {row.full_name || row.email || row.id}
+              </button><small className="sub-cell">{row.email || row.id}</small></td>
               <td><select value={row.role} onChange={event => updateProfileDraft(row.id, "role", event.target.value)} disabled={row.id === profile.id}>
                 <option value="staff">Karyawan</option><option value="store_leader">Store Leader</option><option value="tsh">TSH</option><option value="super_admin">Super Admin</option></select></td>
               <td><select value={row.store_id || ""} onChange={event => updateProfileDraft(row.id, "store_id", event.target.value)} disabled={row.id === profile.id || row.role === "tsh" || row.role === "super_admin"}>
@@ -1477,6 +1660,28 @@ export default function App() {
               <td><button className="btn alt" onClick={() => saveProfileAccess(row)} disabled={busy || row.id === profile.id}>Simpan akses</button></td></tr>)}
               {!profiles.length && <tr><td colSpan={4} className="empty">Belum ada profil pengguna.</td></tr>}
             </tbody></table></div>
+          {selectedHistoryAccountId && <section className="account-session-history" id="account-session-history">
+            <div className="section-head"><div><h3>Riwayat SO — {profiles.find(row => row.id === selectedHistoryAccountId)?.full_name
+              || profiles.find(row => row.id === selectedHistoryAccountId)?.email
+              || onlineUsers.find(row => row.user_id === selectedHistoryAccountId)?.full_name
+              || onlineUsers.find(row => row.user_id === selectedHistoryAccountId)?.email
+              || selectedHistoryAccountId}</h3>
+              <p className="hint">Menampilkan sesi yang dibuat akun ini atau yang memiliki aktivitas scan/hitungan darinya.</p></div>
+              <button type="button" className="btn alt" onClick={() => void showAccountHistory(selectedHistoryAccountId)}>Tutup</button></div>
+            {accountHistoryLoading ? <p className="hint">Memuat riwayat SO akun...</p> : <>
+              <p className="hint">Menghapus sesi akan menghapus seluruh data dan riwayat scan sesi tersebut, termasuk aktivitas pengguna lain.</p>
+              <div className="table-wrap"><table><thead><tr><th>Tanggal mulai</th><th>Toko</th><th>Nama sesi</th><th>Status</th><th>IMEI belum ditemukan</th><th>Aksi</th></tr></thead>
+                <tbody>{selectedAccountSessions.map(row => <tr key={row.id}>
+                  <td>{new Date(row.started_at).toLocaleString("id-ID")}</td>
+                  <td>{stores.find(store => store.id === row.store_id)?.name || row.store_id}</td>
+                  <td>{row.name}</td><td>{row.status === "active" ? "Aktif" : "Riwayat"}</td>
+                  <td>{row.status === "active" ? "—" : Math.max(row.total_expected - row.total_found, 0)}</td>
+                  <td><button className="btn danger" onClick={() => deleteOpnameSession(row)} disabled={busy}>Hapus sesi</button></td>
+                </tr>)}
+                  {!selectedAccountSessions.length && <tr><td colSpan={6} className="empty">Akun ini belum memiliki riwayat SO.</td></tr>}
+                </tbody></table></div>
+            </>}
+          </section>}
         </section>}
       </main>
     </>

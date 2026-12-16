@@ -11,6 +11,9 @@ Aplikasi stock opname per toko dengan React + Vite + Supabase.
 - Super Admin dapat mengunduh template akun kosong atau mengimpor daftar akun dari sheet `DAFTAR AKUN`. Password default digunakan sekali dan pengguna wajib menggantinya saat login pertama.
 - Pengguna dapat mengganti password sendiri setelah memverifikasi password saat ini; lupa password mengirim tautan pemulihan ke email akun.
 - Sesi opname aktif yang dapat diikuti dari beberapa perangkat.
+- Sesi tertutup yang masih memiliki kekurangan IMEI/non-IMEI atau barang non-IMEI belum dihitung dapat dilanjutkan kembali oleh Store Leader toko tersebut.
+- Riwayat dan seluruh data scan sesi otomatis dihapus setelah satu bulan sejak sesi dimulai; sesi aktif juga mengikuti batas waktu ini.
+- Super Admin dapat menghapus satu sesi beserta semua data scan terkait. Excel yang sudah diunduh tidak tersimpan di server dan tidak dapat dihapus oleh aplikasi.
 - Input IMEI manual dan dukungan scanner USB.
 - Opname barang non-IMEI dengan input jumlah fisik per material, petugas pencatat, dan selisih terhadap stok sistem.
 - Scan barcode melalui kamera HP dengan izin browser; laptop dapat memakai scanner USB atau input manual.
@@ -26,7 +29,7 @@ Aplikasi stock opname per toko dengan React + Vite + Supabase.
 ## Penyiapan database Supabase
 Project Supabase yang digunakan: `dlignzoahzlpudncotex`.
 
-1. Buka SQL Editor pada project tersebut dan jalankan seluruh `supabase/schema.sql`. Script ini memperbarui database yang sudah ada dan dapat dijalankan ulang.
+1. Untuk project yang sudah memakai schema sebelumnya, jalankan `supabase/session-management-migration.sql` di SQL Editor. Untuk project baru, jalankan seluruh `supabase/schema.sql`; script tersebut juga memasang fungsi sesi dan menjadwalkan pembersihan data kedaluwarsa setiap hari pukul 03.00 UTC.
 2. Salin `.env.example` menjadi `.env`.
 3. Ambil anon/publishable key dari Project Settings → API Keys, lalu isi `VITE_SUPABASE_ANON_KEY`.
 4. Jangan gunakan `service_role` key di aplikasi browser.
@@ -45,7 +48,7 @@ Project Supabase yang digunakan: `dlignzoahzlpudncotex`.
 File `.env` tidak boleh dimasukkan ke Git. Deploy juga memerlukan `VITE_SUPABASE_URL` dan `VITE_SUPABASE_ANON_KEY` sebagai environment variables.
 
 ## Hak akses
-- **Super Admin (`opnamearea@gmail.com`):** memantau akun online dan sesi aktif, mendaftarkan akun, mengelola role, dan menambah toko. Dashboard operasional opname tidak ditampilkan.
+- **Super Admin (`opnamearea@gmail.com`):** memantau akun online dan sesi aktif; klik nama akun untuk melihat dan menghapus sesi SO yang dibuat atau dikerjakan akun tersebut; mengelola akun dan toko. Dashboard operasional opname tidak ditampilkan.
 - **TSH:** melihat status opname, stok sistem, hasil fisik, dan selisih untuk seluruh toko melalui ringkasan database.
 - **Store Leader:** mengelola stok sistem toko, memulai/menutup sesi, scan, melihat riwayat, dan mengunduh hasil serta berita acara.
 - **Karyawan:** scan dan melihat progres/riwayat sesi pada toko yang ditetapkan.
@@ -91,5 +94,6 @@ GitHub Free, Cloudflare Pages Free, Supabase Free, dan VS Code dapat digunakan t
 - Database menerapkan unique constraint `(store_id, imei)` sehingga IMEI yang sama tidak dapat disimpan dua kali pada toko yang sama.
 - Hanya satu hasil `found` untuk kombinasi sesi dan IMEI yang diterima; keputusan dibuat dalam fungsi database agar aman saat scan bersamaan.
 - RLS membatasi Store Leader/Karyawan ke toko penugasannya; TSH hanya menerima ringkasan lintas toko melalui RPC, dan Super Admin dapat memantau presence.
+- Penghapusan otomatis mengikuti `started_at` (satu bulan kalender), termasuk sesi yang masih aktif. Excel hasil unduhan lokal tidak termasuk retensi server.
 - Database menjadi sumber otorisasi. Jangan menaruh service-role key di aplikasi browser.
 - Lakukan uji akses antar-user dan antar-toko sebelum memasukkan data operasional.
