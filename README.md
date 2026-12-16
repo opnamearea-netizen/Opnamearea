@@ -8,7 +8,7 @@ Aplikasi stock opname per toko dengan React + Vite + Supabase.
 - Import stok IMEI dari CSV atau template Excel: serial dipilih berurutan dari `ManufSerialNumber`, `SN Fisik`, lalu `Serial Number`; baris tanpa ketiganya dilewati. Data barang non-IMEI dibaca dari sheet `master data non imei` dengan `Actual Inventory` sebagai jumlah stok sistem.
 - Banyak toko dan pengguna tanpa batas jumlah toko secara desain. Super Admin dapat menambah toko, melihat semua toko, serta menetapkan role dan toko kepada pengguna.
 - Super Admin dapat mendaftarkan akun baru; TSH tidak perlu ditetapkan ke toko, sementara Store Leader dan Karyawan wajib memiliki toko. Supabase mengirim email undangan aktivasi.
-- Super Admin dapat mengimpor daftar akun dari sheet `DAFTAR AKUN` di `Template_Akun.xlsx`. Password default digunakan sekali dan pengguna wajib menggantinya saat login pertama.
+- Super Admin dapat mengunduh template akun kosong atau mengimpor daftar akun dari sheet `DAFTAR AKUN`. Password default digunakan sekali dan pengguna wajib menggantinya saat login pertama.
 - Pengguna dapat mengganti password sendiri setelah memverifikasi password saat ini; lupa password mengirim tautan pemulihan ke email akun.
 - Sesi opname aktif yang dapat diikuti dari beberapa perangkat.
 - Input IMEI manual dan dukungan scanner USB.
@@ -32,8 +32,9 @@ Project Supabase yang digunakan: `dlignzoahzlpudncotex`.
 6. Deploy Supabase Edge Function untuk undangan dan impor akun:
 
    ```bash
-   supabase login
-   supabase functions deploy admin-create-user --project-ref dlignzoahzlpudncotex
+   npx supabase login
+   npx supabase db query --remote=dlignzoahzlpudncotex --file supabase/schema.sql --yes
+   npx supabase functions deploy admin-create-user --remote=dlignzoahzlpudncotex --use-api
    ```
 
    Function memeriksa JWT dan role Super Admin di server; `SUPABASE_SERVICE_ROLE_KEY` hanya digunakan di lingkungan Edge Function, tidak pernah dimasukkan ke aplikasi web. Pastikan URL situs tercantum di Supabase Authentication → URL Configuration sebagai Site URL dan Redirect URL untuk aktivasi maupun pemulihan password. Untuk domain tambahan, atur secret `APP_ALLOWED_ORIGINS` sebagai daftar origin dipisahkan koma dan `APP_SITE_URL` sebagai alamat tujuan aktivasi.

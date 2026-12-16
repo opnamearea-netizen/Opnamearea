@@ -128,6 +128,13 @@ function downloadWorkbook(filename: string, sheets: Array<{ name: string; rows: 
   URL.revokeObjectURL(url);
 }
 
+function downloadAccountTemplate() {
+  downloadWorkbook("Template_Akun.xlsx", [{
+    name: "DAFTAR AKUN",
+    rows: [["NAMA", "EMAIL", "PASSWORD DEFAULT", "CODE_STORE", "STORE_NAME", "ROLE"]]
+  }]);
+}
+
 export default function App() {
   const [session, setSession] = useState<AuthSession | null>(null);
   const [profile, setProfile] = useState<Profile | null>(null);
@@ -1390,13 +1397,16 @@ export default function App() {
             <button className="btn primary" disabled={busy || (inviteRole !== "tsh" && !stores.length)}>Kirim undangan</button>
           </form>
           <h3>Impor akun dari Template_Akun.xlsx</h3>
-          <p className="hint">Pilih file .xlsx dengan sheet DAFTAR AKUN. Password default dipakai sekali dan wajib diganti saat login pertama; password tidak ditampilkan kembali.</p>
-          <div className="field admin-form"><label>Template akun Excel</label><input type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-            onChange={event => {
-              const file = event.target.files?.[0];
-              if (file) void importAccountsFile(file);
-              event.currentTarget.value = "";
-            }} disabled={busy} /></div>
+          <p className="hint">Template berada di perangkat Anda, bukan otomatis tersedia dari website. Unduh template kosong atau pilih file .xlsx lokal dengan sheet DAFTAR AKUN. Password default dipakai sekali dan wajib diganti saat login pertama; simpan sebagai teks jika perlu nol di depan.</p>
+          <div className="row admin-form">
+            <button type="button" className="btn alt" onClick={downloadAccountTemplate} disabled={busy}><Download size={15} /> Unduh template kosong</button>
+            <div className="field wide"><label>Pilih file template akun</label><input type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+              onChange={event => {
+                const file = event.target.files?.[0];
+                if (file) void importAccountsFile(file);
+                event.currentTarget.value = "";
+              }} disabled={busy} /></div>
+          </div>
           {!!accountImportFailures.length && <div className="table-wrap account-failures">
             <table><thead><tr><th>Baris</th><th>Email</th><th>Hasil</th></tr></thead><tbody>
               {accountImportFailures.map((failure, index) => <tr key={`${failure.row_number}-${index}`}>
