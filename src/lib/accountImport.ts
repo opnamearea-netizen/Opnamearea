@@ -6,6 +6,7 @@ export type AccountTemplateRecord = {
   email: string;
   default_password: string;
   store_id: string | null;
+  store_name: string | null;
   role: AccountTemplateRole;
 };
 
@@ -31,6 +32,7 @@ export function parseAccountTemplate(rows: unknown[][], stores: AccountTemplateS
   }
 
   const seenEmails = new Set<string>();
+  const newStoreNamesByCode = new Map<string, string>();
   const accounts: AccountTemplateRecord[] = [];
   for (const [index, row] of rows.slice(1).entries()) {
     if (!row.some(value => String(value ?? "").trim())) continue;
@@ -60,6 +62,7 @@ export function parseAccountTemplate(rows: unknown[][], stores: AccountTemplateS
     seenEmails.add(email);
 
     let storeId: string | null = null;
+    let resolvedStoreName: string | null = null;
     if (role !== "tsh") {
       const storeCode = indexes.storeCode >= 0 ? String(row[indexes.storeCode] ?? "").trim().toUpperCase() : "";
       const storeName = indexes.storeName >= 0 ? String(row[indexes.storeName] ?? "").trim() : "";
@@ -67,7 +70,15 @@ export function parseAccountTemplate(rows: unknown[][], stores: AccountTemplateS
       if (storeCode) {
         matchedStore = stores.find(store => store.id.toUpperCase() === storeCode);
         if (!matchedStore) {
-          throw new Error(`CODE_STORE "${storeCode}" pada baris ${rowNumber} tidak ditemukan.`);
+          if (!storeName) {
+            throw new Error(`STORE_NAME wajib diisi untuk membuat toko baru dengan CODE_STORE "${storeCode}" pada baris ${rowNumber}.`);
+          }
+          const priorName = newStoreNamesByCode.get(storeCode);
+          if (priorName && normalizeText(priorName) !== normalizeText(storeName)) {
+            throw new Error(`CODE_STORE "${storeCode}" memiliki STORE_NAME berbeda pada template (baris ${rowNumber}).`);
+          }
+          newStoreNamesByCode.set(storeCode, storeName);
+          matchedStore = { id: storeCode, name: storeName };
         }
         if (storeName && normalizeText(matchedStore.name) !== normalizeText(storeName)) {
           throw new Error(`CODE_STORE dan STORE_NAME berbeda pada baris ${rowNumber}.`);
@@ -81,6 +92,7 @@ export function parseAccountTemplate(rows: unknown[][], stores: AccountTemplateS
       }
       if (!matchedStore) throw new Error(`Toko pada baris ${rowNumber} tidak ditemukan. Periksa CODE_STORE atau STORE_NAME.`);
       storeId = matchedStore.id;
+      resolvedStoreName = matchedStore.name;
     }
 
     accounts.push({
@@ -89,6 +101,7 @@ export function parseAccountTemplate(rows: unknown[][], stores: AccountTemplateS
       email,
       default_password: defaultPassword,
       store_id: storeId,
+      store_name: resolvedStoreName,
       role
     });
   }

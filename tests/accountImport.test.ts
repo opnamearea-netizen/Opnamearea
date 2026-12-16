@@ -49,3 +49,30 @@ test("duplicate store names are resolved by CODE_STORE and require it when ambig
     ["Leader", "leader@example.com", "abcdef", "", "Central", "Store Leader"]
   ], stores), /Isi CODE_STORE/);
 });
+
+test("unknown store codes are created from the template name", () => {
+  const header = ["NAMA", "EMAIL", "PASSWORD DEFAULT", "CODE_STORE", "STORE_NAME", "ROLE"];
+  const [account] = parseAccountTemplate([
+    header,
+    ["Leader", "leader@example.com", "abcdef", "M027", "Cabang Baru", "Store Leader"]
+  ], [{ id: "JKT001", name: "Toko Jakarta 001" }]);
+
+  assert.equal(account.store_id, "M027");
+  assert.equal(account.store_name, "Cabang Baru");
+});
+
+test("new store codes require one consistent store name in the template", () => {
+  const header = ["NAMA", "EMAIL", "PASSWORD DEFAULT", "CODE_STORE", "STORE_NAME", "ROLE"];
+  const stores = [{ id: "JKT001", name: "Toko Jakarta 001" }];
+
+  assert.throws(() => parseAccountTemplate([
+    header,
+    ["Leader", "leader@example.com", "abcdef", "M027", "", "Store Leader"]
+  ], stores), /STORE_NAME wajib diisi/);
+
+  assert.throws(() => parseAccountTemplate([
+    header,
+    ["Leader", "leader@example.com", "abcdef", "M027", "Cabang A", "Store Leader"],
+    ["Staff", "staff@example.com", "abcdef", "M027", "Cabang B", "Karyawan"]
+  ], stores), /STORE_NAME berbeda/);
+});

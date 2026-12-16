@@ -688,6 +688,22 @@ export default function App() {
       const accountSheet = sheets.find(sheet => normalizeSheetName(sheet.sheet) === "daftarakun");
       if (!accountSheet) throw new Error("Sheet DAFTAR AKUN tidak ditemukan.");
       const accounts = parseAccountTemplate(accountSheet.data, stores);
+      const knownStoreIds = new Set(stores.map(store => store.id.toUpperCase()));
+      const storesToCreate = new Map<string, StoreRow>();
+      for (const account of accounts) {
+        if (account.store_id && account.store_name && !knownStoreIds.has(account.store_id.toUpperCase())) {
+          storesToCreate.set(account.store_id, { id: account.store_id, name: account.store_name });
+        }
+      }
+      if (storesToCreate.size) {
+        const newStores = [...storesToCreate.values()];
+        const { error: storeError } = await supabase.from("stores").insert(newStores);
+        if (storeError) {
+          notify(`Gagal membuat toko dari template: ${storeError.message}`, "bad");
+          return;
+        }
+        setStores(current => [...current, ...newStores].sort((a, b) => a.name.localeCompare(b.name)));
+      }
       const { data, error } = await supabase.functions.invoke("admin-create-user", {
         body: { accounts }
       });
@@ -1419,7 +1435,7 @@ export default function App() {
             <button className="btn primary" disabled={busy || (inviteRole !== "tsh" && !stores.length)}>Kirim undangan</button>
           </form>
           <h3>Impor akun dari Template_Akun.xlsx</h3>
-          <p className="hint">Template berada di perangkat Anda, bukan otomatis tersedia dari website. Unduh template kosong atau pilih file .xlsx lokal dengan sheet DAFTAR AKUN. Untuk Store Leader/Karyawan, isi CODE_STORE atau STORE_NAME terdaftar; jika nama toko sama, isi CODE_STORE. Untuk TSH, kosongkan kolom toko. Password default wajib diganti saat login pertama.</p>
+          <p className="hint">Template berada di perangkat Anda, bukan otomatis tersedia dari website. Unduh template kosong atau pilih file .xlsx lokal dengan sheet DAFTAR AKUN. Toko baru akan dibuat otomatis jika CODE_STORE dan STORE_NAME diisi. Jika nama toko sama, isi CODE_STORE. Untuk TSH, kosongkan kolom toko. Password default wajib diganti saat login pertama.</p>
           <p className="hint">Toko terdaftar: {stores.length ? stores.map(store => `${store.id} — ${store.name}`).join("; ") : "belum ada; daftarkan toko terlebih dahulu."}</p>
           <div className="row admin-form">
             <button type="button" className="btn alt" onClick={downloadAccountTemplate} disabled={busy}><Download size={15} /> Unduh template kosong</button>
