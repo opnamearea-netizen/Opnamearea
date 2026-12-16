@@ -593,6 +593,8 @@ export default function App() {
   }, [profile?.role]);
 
   const foundCount = useMemo(() => stock.filter(row => row.found).length, [stock]);
+  const hasClosedSessionHistory = history.some(row => row.status === "closed");
+  const showSessionWorkspace = Boolean(activeSession) || !hasClosedSessionHistory;
   const progress = stock.length ? Math.round(foundCount / stock.length * 100) : 0;
   const nonImeiTotals = useMemo(() => nonImeiStock.reduce((totals, row) => ({
     expected: totals.expected + row.expected_quantity,
@@ -1472,7 +1474,9 @@ export default function App() {
           </div>
           <p className="session-state">{activeSession
             ? `Sesi aktif: ${activeSession.name} — perangkat lain dapat scan secara realtime.`
-            : "Belum ada sesi aktif."}</p>
+            : hasClosedSessionHistory
+              ? "Sesi sebelumnya sudah ditutup dan tersimpan di riwayat."
+              : "Belum ada sesi aktif."}</p>
           {!activeSession && profile?.role === "store_leader" && (
             <p className="hint">{!storeId
               ? "Akun belum terhubung ke toko. Minta Super Admin menetapkan toko."
@@ -1482,6 +1486,7 @@ export default function App() {
           )}
         </section>
 
+        {showSessionWorkspace ? <>
         <div className="stats">
             <button type="button" className="stat stat-button" aria-label={`Tampilkan seluruh ${stock.length} IMEI`} onClick={() => focusStockList("all")}><span>Total IMEI</span><b>{stock.length}</b></button>
             <button type="button" className="stat stat-button" aria-label={`Tampilkan ${foundCount} IMEI ditemukan`} onClick={() => focusStockList("found")}><span>IMEI ditemukan</span><b>{foundCount}</b></button>
@@ -1562,6 +1567,10 @@ export default function App() {
             </tbody></table></div>
           {!activeSession && !!nonImeiStock.length && <p className="hint">Mulai sesi opname untuk memasukkan jumlah fisik.</p>}
         </section>
+        </> : <section className="card">
+          <h2>Opname ditutup</h2>
+          <p className="hint">Data sesi yang sudah ditutup disimpan di Riwayat sesi toko. Untuk melihat atau memperbaiki kekurangan, klik Lanjutkan sesi pada riwayat yang masih belum lengkap.</p>
+        </section>}
 
         <section className="card">
           <h2>Riwayat sesi toko</h2>

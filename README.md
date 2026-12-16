@@ -11,6 +11,7 @@ Aplikasi stock opname per toko dengan React + Vite + Supabase.
 - Super Admin dapat mengunduh template akun kosong atau mengimpor daftar akun dari sheet `DAFTAR AKUN`. Password default digunakan sekali dan pengguna wajib menggantinya saat login pertama.
 - Pengguna dapat mengganti password sendiri setelah memverifikasi password saat ini; lupa password mengirim tautan pemulihan ke email akun.
 - Sesi opname aktif yang dapat diikuti dari beberapa perangkat.
+- Setelah sesi ditutup, panel scan dan hitungan non-IMEI disembunyikan; hasil dan kekurangan tetap tersedia di riwayat sesi.
 - Sesi tertutup yang masih memiliki kekurangan IMEI/non-IMEI atau barang non-IMEI belum dihitung dapat dilanjutkan kembali oleh Store Leader toko tersebut.
 - Riwayat dan seluruh data scan sesi otomatis dihapus setelah satu bulan sejak sesi dimulai; sesi aktif juga mengikuti batas waktu ini.
 - Super Admin dapat menghapus satu sesi beserta semua data scan terkait. Excel yang sudah diunduh tidak tersimpan di server dan tidak dapat dihapus oleh aplikasi.
