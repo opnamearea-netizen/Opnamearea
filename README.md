@@ -15,6 +15,7 @@ Aplikasi stock opname per toko dengan React + Vite + Supabase.
 - Opname barang non-IMEI dengan input jumlah fisik per material, petugas pencatat, dan selisih terhadap stok sistem.
 - Scan barcode melalui kamera HP dengan izin browser; laptop dapat memakai scanner USB atau input manual.
 - Daftar IMEI menampilkan hasil terscan terlebih dahulu; pilih `Semua` untuk melihat stok yang belum terscan.
+- Hasil dan rekap IMEI dapat diunduh sebagai satu file Excel dengan sheet terpisah; catatan scan duplikat tetap ada di riwayat sesi tetapi tidak dimasukkan sebagai baris hasil unduhan.
 - Hasil scan dibagikan secara realtime antarpengguna pada sesi yang sama.
 - Anti-duplikat atomik di database, termasuk ketika beberapa perangkat scan IMEI yang sama bersamaan.
 - Bunyi serta indikator warna untuk hasil terdaftar, duplikat, dan tidak terdaftar; log scan menampilkan nama karyawan.

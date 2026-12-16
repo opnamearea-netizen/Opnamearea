@@ -8,6 +8,7 @@ import {
 } from "lucide-react";
 import { hasSupabaseConfig, isPasswordSetupRedirect, supabase } from "./lib/supabase";
 import { parseAccountTemplate } from "./lib/accountImport";
+import { buildStockResultAndRecapSheets, excludeDuplicateScanEvents } from "./lib/stockExport";
 import { normalizeImei, parseImeiMaster, parseNonImeiMaster, type ImeiImportItem, type NonImeiImportItem } from "./lib/stockImport";
 
 type UserRole = "super_admin" | "tsh" | "store_leader" | "staff";
@@ -52,18 +53,6 @@ function parseCsv(text: string) {
   row.push(value);
   if (row.some(cell => cell.trim())) rows.push(row);
   return rows;
-}
-
-function exportCsv(filename: string, rows: Array<Record<string, string | number>>) {
-  if (!rows.length) return;
-  const headers = Object.keys(rows[0]);
-  const escape = (value: string | number) => `"${String(value).replace(/"/g, '""')}"`;
-  const csv = [headers.map(escape).join(","), ...rows.map(row => headers.map(h => escape(row[h] ?? "")).join(","))].join("\n");
-  const blob = new Blob(["\uFEFF" + csv], { type: "text/csv;charset=utf-8" });
-  const url = URL.createObjectURL(blob);
-  const anchor = document.createElement("a");
-  anchor.href = url; anchor.download = filename; anchor.click();
-  URL.revokeObjectURL(url);
 }
 
 function escapeXml(value: string) {
@@ -912,27 +901,16 @@ export default function App() {
     scannerRef.current = null;
   }
 
-  function exportResult() {
-    exportCsv("hasil-opname.csv", stock.map(row => ({
-      Store: stores.find(s => s.id === storeId)?.name || storeId,
-      IMEI: row.imei, Brand: row.brand, Tipe: row.type,
-      Status: row.found ? "Ditemukan" : "Belum ditemukan",
-      Metode: row.method || "-", Waktu_Scan: row.time || "-"
-    })));
-  }
-
-  function exportRecap() {
-    const groups = new Map<string, { Brand: string; Tipe: string; Total: number; Ditemukan: number }>();
-    stock.forEach(row => {
-      const key = `${row.brand}||${row.type}`;
-      const group = groups.get(key) || { Brand: row.brand, Tipe: row.type, Total: 0, Ditemukan: 0 };
-      group.Total++; if (row.found) group.Ditemukan++;
-      groups.set(key, group);
-    });
-    exportCsv("rekap-brand-tipe.csv", [...groups.values()].map(row => ({
-      ...row, Belum: row.Total - row.Ditemukan,
-      Progress: `${Math.round(row.Ditemukan / row.Total * 100)}%`
-    })));
+  function exportResultsWorkbook() {
+    if (!stock.length) return;
+    const safeStoreId = storeId.replace(/[^A-Z0-9_-]/gi, "-");
+    const filename = `hasil-rekap-${safeStoreId}-${new Date().toISOString().slice(0, 10)}.xlsx`;
+    downloadWorkbook(filename, buildStockResultAndRecapSheets(
+      stock,
+      stores.find(store => store.id === storeId)?.name || storeId,
+      activeSession?.name || "-"
+    ));
+    notify("Excel Hasil dan Rekap berhasil diunduh. Data scan duplikat tidak disertakan.", "good");
   }
 
   async function exportOpnameWorkbook() {
@@ -998,7 +976,7 @@ export default function App() {
         found ? new Date(found.scanned_at).toLocaleString("id-ID") : "-"
       ]);
     });
-    events.filter(event => event.result !== "found").forEach(event => {
+    excludeDuplicateScanEvents(events).filter(event => event.result !== "found").forEach(event => {
       resultRows.push([
         "IMEI",
         resultRows.length,
@@ -1377,12 +1355,12 @@ export default function App() {
           </section>
 
           <section className="card" id="imei-list">
-            <div className="section-head"><h2>4. Daftar IMEI</h2><button className="btn alt" onClick={exportResult} disabled={!stock.length}><Download size={15} /> Hasil CSV</button></div>
+            <div className="section-head"><h2>4. Daftar IMEI</h2><button className="btn alt" onClick={exportResultsWorkbook} disabled={!stock.length}><Download size={15} /> Unduh Hasil & Rekap Excel</button></div>
             <p className="hint">Daftar menampilkan IMEI yang berhasil terscan. Pilih Semua untuk melihat stok yang belum terscan.</p>
+            <p className="hint">Scan duplikat tetap tersimpan di riwayat sesi, tetapi tidak dimasukkan sebagai baris hasil pada file Excel.</p>
             <div className="row filter-row">
               <select value={filter} onChange={event => setFilter(event.target.value)}><option value="all">Semua</option><option value="found">Ditemukan</option><option value="missing">Belum ditemukan</option></select>
               <input value={search} onChange={event => setSearch(event.target.value)} placeholder="Cari IMEI / brand / tipe" />
-              <button className="btn alt" onClick={exportRecap} disabled={!stock.length}><Download size={15} /> Rekap</button>
             </div>
             <div className="table-wrap"><table><thead><tr><th>IMEI</th><th>Brand</th><th>Tipe</th><th>Status</th></tr></thead>
               <tbody>{filteredStock.map(row => <tr key={row.imei}><td className="mono"><strong>{row.imei}</strong></td><td>{row.brand}</td><td>{row.type}</td>
