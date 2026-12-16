@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Session as AuthSession } from "@supabase/supabase-js";
 import { strToU8, zipSync } from "fflate";
-import { Html5Qrcode } from "html5-qrcode";
+import { Html5Qrcode, Html5QrcodeSupportedFormats } from "html5-qrcode";
 import {
   Camera, Check, Download, KeyRound, LogOut, PackageSearch, ScanLine,
   Store, Upload, UserRound, XCircle
@@ -179,6 +179,7 @@ export default function App() {
   const playedScanIds = useRef(new Set<string>());
   const audioContext = useRef<AudioContext | null>(null);
   const scannerRef = useRef<Html5Qrcode | null>(null);
+  const recentCameraScans = useRef(new Map<string, number>());
   const inputRef = useRef<HTMLInputElement>(null);
 
   const notify = (text: string, type = "neutral") => setMessage({ text, type });
@@ -855,14 +856,40 @@ export default function App() {
 
   async function startCamera() {
     if (!activeSession) { notify("Mulai sesi opname terlebih dahulu.", "bad"); return; }
+    if (scannerRef.current?.isScanning) { notify("Kamera sudah aktif.", "neutral"); return; }
     prepareScanAudio();
     try {
-      const scanner = new Html5Qrcode("reader");
+      const scanner = new Html5Qrcode("reader", {
+        verbose: false,
+        formatsToSupport: [
+          Html5QrcodeSupportedFormats.CODE_128,
+          Html5QrcodeSupportedFormats.CODE_39,
+          Html5QrcodeSupportedFormats.CODE_93,
+          Html5QrcodeSupportedFormats.DATA_MATRIX,
+          Html5QrcodeSupportedFormats.EAN_13,
+          Html5QrcodeSupportedFormats.EAN_8,
+          Html5QrcodeSupportedFormats.ITF,
+          Html5QrcodeSupportedFormats.QR_CODE,
+          Html5QrcodeSupportedFormats.UPC_A,
+          Html5QrcodeSupportedFormats.UPC_E,
+          Html5QrcodeSupportedFormats.UPC_EAN_EXTENSION
+        ]
+      });
       scannerRef.current = scanner;
       await scanner.start(
         { facingMode: "environment" },
-        { fps: 12, qrbox: { width: 280, height: 170 } },
-        decoded => recordScan(decoded, "Kamera"),
+        { fps: 20, qrbox: { width: 280, height: 170 }, disableFlip: true },
+        decoded => {
+          const code = normalizeImei(decoded);
+          const now = Date.now();
+          for (const [recentCode, scannedAt] of recentCameraScans.current) {
+            if (now - scannedAt >= 1500) recentCameraScans.current.delete(recentCode);
+          }
+          const lastScannedAt = recentCameraScans.current.get(code);
+          if (lastScannedAt && now - lastScannedAt < 1500) return;
+          recentCameraScans.current.set(code, now);
+          void recordScan(decoded, "Kamera");
+        },
         () => {}
       );
       notify("Kamera aktif. Arahkan barcode IMEI ke bingkai.", "neutral");
