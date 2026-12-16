@@ -1353,7 +1353,7 @@ export default function App() {
               <div className="section-head"><h2><ScanLine size={17} /> 3. Scan IMEI</h2>
                 {scanEventFilter === "duplicate" && <button className="btn alt" onClick={() => setScanEventFilter("all")}>Hapus filter duplikat</button>}
               </div>
-            <div className="row">
+            <div className="row scan-actions">
               <button className="btn primary" onClick={startCamera} disabled={!activeSession}><Camera size={16} /> Kamera HP</button>
               <button className="btn alt" onClick={stopCamera}>Matikan kamera</button>
             </div>
