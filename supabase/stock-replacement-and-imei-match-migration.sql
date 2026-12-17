@@ -17,6 +17,7 @@ begin
   if not public.can_access_store(p_store_id) then
     raise exception 'Akun tidak memiliki akses ke toko ini.';
   end if;
+  perform pg_advisory_xact_lock(hashtextextended(p_store_id, 0));
   if exists (
     select 1 from public.opname_sessions
     where store_id = p_store_id and status = 'active'
@@ -26,6 +27,10 @@ begin
   if jsonb_typeof(coalesce(p_imei_items, '[]'::jsonb)) <> 'array'
     or jsonb_typeof(coalesce(p_non_imei_items, '[]'::jsonb)) <> 'array' then
     raise exception 'Format data stok tidak valid.';
+  end if;
+  if jsonb_array_length(coalesce(p_imei_items, '[]'::jsonb)) = 0
+    and jsonb_array_length(coalesce(p_non_imei_items, '[]'::jsonb)) = 0 then
+    raise exception 'File tidak berisi data stok yang dapat diimpor.';
   end if;
 
   delete from public.stock_items where store_id = p_store_id;

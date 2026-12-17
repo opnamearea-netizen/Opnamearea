@@ -5,7 +5,7 @@ import { parseAccountTemplate } from "../src/lib/accountImport.ts";
 test("account template resolves store roles and permits TSH without a store", () => {
   const parsed = parseAccountTemplate([
     ["NAMA", "EMAIL", "PASSWORD DEFAULT", "CODE_STORE", "STORE_NAME", "ROLE"],
-    ["Leader", "leader@example.com", 123456, "BDG01", "Bandung", "Store Leader"],
+    ["Leader", "leader@example.com", 123456, "BDG01", "Bandung", "STORE_LEADER"],
     ["Supervisor", "tsh@example.com", "001234", "", "", "TSH"]
   ], [{ id: "BDG01", name: "Bandung" }]);
 
@@ -32,6 +32,18 @@ test("account template rejects store mismatches and duplicate emails", () => {
     ["Leader", "leader@example.com", "abcdef", "BDG01", "Bandung", "Store Leader"],
     ["Duplicate", "LEADER@example.com", "abcdef", "BDG01", "Bandung", "Store Leader"]
   ], stores), /duplikat/);
+});
+
+test("account template rejects Admin as a store", () => {
+  const header = ["NAMA", "EMAIL", "PASSWORD DEFAULT", "CODE_STORE", "STORE_NAME", "ROLE"];
+  assert.throws(() => parseAccountTemplate([
+    header,
+    ["Leader", "leader@example.com", "abcdef", "ADM", "Admin", "Store Leader"]
+  ], []), /bukan nama toko/);
+  assert.throws(() => parseAccountTemplate([
+    header,
+    ["Leader", "leader@example.com", "abcdef", "ADM", "", "Store Leader"]
+  ], [{ id: "ADM", name: "Admin" }]), /bukan nama toko/);
 });
 
 test("duplicate store names are resolved by CODE_STORE and require it when ambiguous", () => {

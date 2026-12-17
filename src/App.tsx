@@ -2,14 +2,28 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Session as AuthSession } from "@supabase/supabase-js";
 import { strToU8, zipSync } from "fflate";
 import { Html5Qrcode, Html5QrcodeSupportedFormats } from "html5-qrcode";
+import { jsPDF } from "jspdf";
 import {
-  Camera, Check, Download, KeyRound, LogOut, PackageSearch, ScanLine,
-  Store, Upload, UserRound, XCircle
+  Camera, Check, ChevronDown, ChevronUp, Download, KeyRound, LogOut,
+  PackageSearch, ScanLine, Store, Trash2, Upload, UserRound, XCircle
 } from "lucide-react";
 import { hasSupabaseConfig, isPasswordSetupRedirect, supabase } from "./lib/supabase";
 import { parseAccountTemplate } from "./lib/accountImport";
-import { buildStockResultAndRecapSheets, excludeDuplicateScanEvents } from "./lib/stockExport";
-import { imeiMatchKey, normalizeImei, parseImeiMaster, parseNonImeiMaster, type ImeiImportItem, type NonImeiImportItem } from "./lib/stockImport";
+import { isOpnameComplete } from "./lib/opnameCompletion";
+import { fetchAllPages } from "./lib/paginatedQuery";
+import {
+  buildOpnameMinutesSheet, buildStockResultAndRecapSheets, excludeDuplicateScanEvents, formatOpnameDate
+} from "./lib/stockExport";
+import { isAdminStoreName } from "./lib/storeName";
+import {
+  excludeAdminStore, isStoreOverviewIncomplete, prioritizeIncompleteStores, storeOverviewStatusLabel,
+  type StoreOverviewRow
+} from "./lib/storeOverview";
+import {
+  hasImeiMasterHeaders, hasNonImeiMasterHeaders, imeiMatchKey, normalizeImei,
+  parseDelimitedText, parseImeiMaster, parseNonImeiMaster,
+  type ImeiImportItem, type NonImeiImportItem
+} from "./lib/stockImport";
 
 type UserRole = "super_admin" | "tsh" | "store_leader" | "staff";
 type Profile = { id: string; full_name: string | null; email: string | null; role: UserRole; store_id: string | null; must_change_password: boolean };
@@ -37,6 +51,7 @@ type SessionRow = {
   uncounted_non_imei?: number;
   missing_non_imei?: number;
 };
+
 type UploadedFileRow = {
   id: string;
   store_id: string;
@@ -49,33 +64,7 @@ type UploadedFileRow = {
 };
 type ScanEvent = { id: string; imei: string; result: "found" | "duplicate" | "unlisted"; method: string | null; scanned_at: string; scanned_by_name: string | null };
 type OnlineUser = { user_id: string; full_name: string | null; email: string | null; role: UserRole; store_name: string | null; session_name: string | null; last_seen: string; is_doing_opname: boolean };
-type StoreOverview = { store_id: string; store_name: string; session_name: string | null; status: "active" | "closed" | "not_started"; started_at: string | null; ended_at: string | null; total_expected: number; total_found: number; total_missing: number; total_surplus: number };
-
 const normalizeSheetName = (value: string) => value.trim().toLowerCase().replace(/[^a-z0-9]/g, "");
-
-function parseCsv(text: string) {
-  const rows: string[][] = [];
-  let row: string[] = [];
-  let value = "";
-  let quoted = false;
-  for (let i = 0; i < text.length; i++) {
-    const char = text[i];
-    if (char === '"') {
-      if (quoted && text[i + 1] === '"') { value += '"'; i++; }
-      else quoted = !quoted;
-    } else if (char === "," && !quoted) {
-      row.push(value); value = "";
-    } else if ((char === "\n" || char === "\r") && !quoted) {
-      if (char === "\r" && text[i + 1] === "\n") i++;
-      row.push(value); value = "";
-      if (row.some(cell => cell.trim())) rows.push(row);
-      row = [];
-    } else value += char;
-  }
-  row.push(value);
-  if (row.some(cell => cell.trim())) rows.push(row);
-  return rows;
-}
 
 function escapeXml(value: string) {
   return value.replace(/[<>&"']/g, character => ({
@@ -94,40 +83,169 @@ function columnName(index: number) {
   return name;
 }
 
-function createWorkbook(sheets: Array<{ name: string; rows: Array<Array<string | number>> }>) {
+type WorkbookSheet = {
+  name: string;
+  rows: Array<Array<string | number>>;
+  thickBox?: boolean;
+  centerFirstRow?: boolean;
+  columnWidths?: number[];
+  rowHeights?: Record<number, number>;
+  mergeCells?: string[];
+  cellStyles?: Record<string, number>;
+  cellBorders?: Record<string, number>;
+  printLandscape?: boolean;
+  hideGridlines?: boolean;
+  logoImage?: Uint8Array;
+};
+
+function createWorkbook(sheets: WorkbookSheet[]) {
+  const imageSheets = sheets
+    .map((sheet, index) => ({ sheet, index }))
+    .filter(({ sheet }) => sheet.logoImage);
   const contentTypes = [
     '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
     '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">',
     '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>',
     '<Default Extension="xml" ContentType="application/xml"/>',
+    ...(imageSheets.length ? ['<Default Extension="png" ContentType="image/png"/>'] : []),
     '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>',
+    '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>',
     ...sheets.map((_, index) => `<Override PartName="/xl/worksheets/sheet${index + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`),
+    ...imageSheets.map(({ index }) => `<Override PartName="/xl/drawings/drawing${index + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>`),
     '</Types>'
   ].join("");
   const workbook = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>${sheets.map((sheet, index) => `<sheet name="${escapeXml(sheet.name)}" sheetId="${index + 1}" r:id="rId${index + 1}"/>`).join("")}</sheets></workbook>`;
-  const workbookRelations = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${sheets.map((_, index) => `<Relationship Id="rId${index + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${index + 1}.xml"/>`).join("")}</Relationships>`;
-  const worksheetFiles = Object.fromEntries(sheets.map((sheet, sheetIndex) => {
-    const rows = sheet.rows.map((row, rowIndex) => {
-      const cells = row.map((value, columnIndex) => {
-        const address = `${columnName(columnIndex)}${rowIndex + 1}`;
-        if (typeof value === "number") return `<c r="${address}"><v>${value}</v></c>`;
-        return `<c r="${address}" t="inlineStr"><is><t xml:space="preserve">${escapeXml(value)}</t></is></c>`;
-      }).join("");
-      return `<row r="${rowIndex + 1}">${cells}</row>`;
-    }).join("");
-    return [`xl/worksheets/sheet${sheetIndex + 1}.xml`, strToU8(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>${rows}</sheetData></worksheet>`)];
+  const workbookRelations = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${sheets.map((_, index) => `<Relationship Id="rId${index + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${index + 1}.xml"/>`).join("")}<Relationship Id="rId${sheets.length + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>`;
+  const baseCellStyles = [
+    '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>',
+    ...[1, 2, 3, 4, 5, 6, 7, 8].map(borderId => `<xf numFmtId="0" fontId="0" fillId="0" borderId="${borderId}" xfId="0" applyBorder="1"/>`),
+    '<xf numFmtId="0" fontId="1" fillId="0" borderId="5" xfId="0" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>',
+    '<xf numFmtId="0" fontId="2" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>',
+    '<xf numFmtId="0" fontId="3" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>',
+    '<xf numFmtId="0" fontId="4" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>',
+    '<xf numFmtId="0" fontId="4" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>',
+    '<xf numFmtId="0" fontId="3" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment horizontal="left" vertical="center" wrapText="1"/></xf>',
+    '<xf numFmtId="0" fontId="4" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment horizontal="left" vertical="top" wrapText="1"/></xf>',
+    '<xf numFmtId="0" fontId="3" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>',
+    '<xf numFmtId="0" fontId="3" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>',
+    '<xf numFmtId="0" fontId="4" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>',
+    '<xf numFmtId="0" fontId="4" fillId="0" borderId="10" xfId="0" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>',
+    '<xf numFmtId="0" fontId="4" fillId="0" borderId="9" xfId="0" applyBorder="1"/>'
+  ];
+  const borderVariantIds = [11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22];
+  const borderVariantStyles = baseCellStyles.flatMap(style => borderVariantIds.map(borderId => {
+    const withBorder = style.includes('applyBorder="')
+      ? style.replace(/applyBorder="[^"]+"/, 'applyBorder="1"')
+      : style.replace("<xf ", '<xf applyBorder="1" ');
+    return withBorder.replace(/borderId="\d+"/, `borderId="${borderId}"`);
   }));
+  const styles = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+    <fonts count="5">
+      <font><sz val="11"/><name val="Calibri"/></font>
+      <font><b/><sz val="12"/><name val="Calibri"/></font>
+      <font><b/><sz val="14"/><color rgb="FF141F35"/><name val="Calibri"/></font>
+      <font><b/><sz val="11"/><color rgb="FF141F35"/><name val="Calibri"/></font>
+      <font><sz val="11"/><color rgb="FF141F35"/><name val="Calibri"/></font>
+    </fonts>
+    <fills count="1"><fill><patternFill patternType="none"/></fill></fills>
+    <borders count="23">
+      <border/>
+      <border><left/><right/><top style="thick"><color auto="1"/></top><bottom/></border>
+      <border><left/><right style="thick"><color auto="1"/></right><top/><bottom/></border>
+      <border><left/><right/><top/><bottom style="thick"><color auto="1"/></bottom></border>
+      <border><left style="thick"><color auto="1"/></left><right/><top/><bottom/></border>
+      <border><left style="thick"><color auto="1"/></left><right/><top style="thick"><color auto="1"/></top><bottom/></border>
+      <border><left/><right style="thick"><color auto="1"/></right><top style="thick"><color auto="1"/></top><bottom/></border>
+      <border><left style="thick"><color auto="1"/></left><right/><top/><bottom style="thick"><color auto="1"/></bottom></border>
+      <border><left/><right style="thick"><color auto="1"/></right><top/><bottom style="thick"><color auto="1"/></bottom></border>
+      <border><left/><right/><top/><bottom style="thin"><color rgb="FFDB1F2D"/></bottom></border>
+      <border><left/><right/><top/><bottom style="thin"><color rgb="FF141F35"/></bottom></border>
+      <border><left style="thick"><color rgb="FF141F35"/></left><right/><top/><bottom/></border>
+      <border><left/><right style="thick"><color rgb="FF141F35"/></right><top/><bottom/></border>
+      <border><left/><right/><top style="thick"><color rgb="FF141F35"/></top><bottom/></border>
+      <border><left/><right/><top/><bottom style="thick"><color rgb="FF141F35"/></bottom></border>
+      <border><left style="thick"><color rgb="FF141F35"/></left><right/><top style="thick"><color rgb="FF141F35"/></top><bottom/></border>
+      <border><left/><right style="thick"><color rgb="FF141F35"/></right><top style="thick"><color rgb="FF141F35"/></top><bottom/></border>
+      <border><left style="thick"><color rgb="FF141F35"/></left><right/><top/><bottom style="thick"><color rgb="FF141F35"/></bottom></border>
+      <border><left/><right style="thick"><color rgb="FF141F35"/></right><top/><bottom style="thick"><color rgb="FF141F35"/></bottom></border>
+      <border><left style="thin"><color rgb="FF141F35"/></left><right/><top/><bottom style="thin"><color rgb="FF141F35"/></bottom></border>
+      <border><left/><right style="thin"><color rgb="FF141F35"/></right><top/><bottom style="thin"><color rgb="FF141F35"/></bottom></border>
+      <border><left style="thin"><color rgb="FF141F35"/></left><right/><top/><bottom style="thin"><color rgb="FFDB1F2D"/></bottom></border>
+      <border><left/><right style="thin"><color rgb="FF141F35"/></right><top/><bottom style="thin"><color rgb="FFDB1F2D"/></bottom></border>
+    </borders>
+    <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+    <cellXfs count="${baseCellStyles.length + borderVariantStyles.length}">${baseCellStyles.join("")}${borderVariantStyles.join("")}</cellXfs>
+    <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
+  </styleSheet>`;
+  const worksheetFiles = sheets.flatMap((sheet, sheetIndex) => {
+    const columnCount = Math.max(0, ...sheet.rows.map(row => row.length));
+    const columns = sheet.columnWidths?.length
+      ? `<cols>${sheet.columnWidths.map((width, index) => `<col min="${index + 1}" max="${index + 1}" width="${width}" customWidth="1"/>`).join("")}</cols>`
+      : "";
+    const rows = sheet.rows.map((row, rowIndex) => {
+      const cells = Array.from({ length: sheet.thickBox ? columnCount : row.length }, (_, columnIndex) => {
+        const value = row[columnIndex] ?? "";
+        const address = `${columnName(columnIndex)}${rowIndex + 1}`;
+        let styleId = 0;
+        if (sheet.thickBox) {
+          const top = rowIndex === 0;
+          const bottom = rowIndex === sheet.rows.length - 1;
+          const left = columnIndex === 0;
+          const right = columnIndex === columnCount - 1;
+          styleId = top && left ? 5 : top && right ? 6 : bottom && left ? 7 : bottom && right ? 8 : top ? 1 : right ? 2 : bottom ? 3 : left ? 4 : 0;
+        }
+        if (sheet.centerFirstRow && rowIndex === 0 && columnIndex === 0) styleId = 9;
+        if (sheet.cellStyles?.[address] !== undefined) styleId = sheet.cellStyles[address];
+        const borderId = sheet.cellBorders?.[address];
+        if (borderId !== undefined) {
+          styleId = baseCellStyles.length + styleId * borderVariantIds.length + borderId - 11;
+        }
+        const style = styleId ? ` s="${styleId}"` : "";
+        if (typeof value === "number") return `<c r="${address}"${style}><v>${value}</v></c>`;
+        if (value === "") return `<c r="${address}"${style}/>`;
+        return `<c r="${address}"${style} t="inlineStr"><is><t xml:space="preserve">${escapeXml(value)}</t></is></c>`;
+      }).join("");
+      const height = sheet.rowHeights?.[rowIndex + 1];
+      return `<row r="${rowIndex + 1}"${height ? ` ht="${height}" customHeight="1"` : ""}>${cells}</row>`;
+    }).join("");
+    const mergeRanges = sheet.mergeCells || (sheet.centerFirstRow && columnCount > 1
+      ? [`A1:${columnName(columnCount - 1)}1`]
+      : []);
+    const mergeCells = mergeRanges.length
+      ? `<mergeCells count="${mergeRanges.length}">${mergeRanges.map(range => `<mergeCell ref="${range}"/>`).join("")}</mergeCells>`
+      : "";
+    const sheetProperties = sheet.printLandscape ? '<sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>' : "";
+    const sheetViews = sheet.hideGridlines ? '<sheetViews><sheetView showGridLines="0" workbookViewId="0"/></sheetViews>' : "";
+    const printSettings = sheet.printLandscape
+      ? '<pageMargins left="0.25" right="0.25" top="0.35" bottom="0.35" header="0.15" footer="0.15"/>'
+        + '<pageSetup paperSize="9" orientation="landscape" fitToWidth="1" fitToHeight="1"/>'
+      : "";
+    const drawingTag = sheet.logoImage ? '<drawing r:id="rId1"/>' : "";
+    const worksheet = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">${sheetProperties}${sheetViews}${columns}<sheetData>${rows}</sheetData>${mergeCells}${printSettings}${drawingTag}</worksheet>`;
+    const entries: Array<[string, Uint8Array]> = [[`xl/worksheets/sheet${sheetIndex + 1}.xml`, strToU8(worksheet)]];
+    if (sheet.logoImage) {
+      const drawing = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><xdr:oneCellAnchor><xdr:from><xdr:col>0</xdr:col><xdr:colOff>19050</xdr:colOff><xdr:row>0</xdr:row><xdr:rowOff>19050</xdr:rowOff></xdr:from><xdr:ext cx="400050" cy="381000"/><xdr:pic><xdr:nvPicPr><xdr:cNvPr id="1" name="Erajaya Logo"/><xdr:cNvPicPr><a:picLocks noChangeAspect="1"/></xdr:cNvPicPr></xdr:nvPicPr><xdr:blipFill><a:blip r:embed="rId1"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill><xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="400050" cy="381000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic><xdr:clientData/></xdr:oneCellAnchor></xdr:wsDr>`;
+      const worksheetRelations = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing${sheetIndex + 1}.xml"/></Relationships>`;
+      const drawingRelations = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/erajaya-logo-${sheetIndex + 1}.png"/></Relationships>`;
+      entries.push([`xl/worksheets/_rels/sheet${sheetIndex + 1}.xml.rels`, strToU8(worksheetRelations)]);
+      entries.push([`xl/drawings/drawing${sheetIndex + 1}.xml`, strToU8(drawing)]);
+      entries.push([`xl/drawings/_rels/drawing${sheetIndex + 1}.xml.rels`, strToU8(drawingRelations)]);
+      entries.push([`xl/media/erajaya-logo-${sheetIndex + 1}.png`, sheet.logoImage]);
+    }
+    return entries;
+  });
   const files = {
     "[Content_Types].xml": strToU8(contentTypes),
     "_rels/.rels": strToU8('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>'),
     "xl/workbook.xml": strToU8(workbook),
     "xl/_rels/workbook.xml.rels": strToU8(workbookRelations),
-    ...worksheetFiles
+    "xl/styles.xml": strToU8(styles),
+    ...Object.fromEntries(worksheetFiles)
   };
   return zipSync(files, { level: 6 });
 }
 
-function downloadWorkbook(filename: string, sheets: Array<{ name: string; rows: Array<Array<string | number>> }>) {
+function downloadWorkbook(filename: string, sheets: WorkbookSheet[]) {
   const workbook = createWorkbook(sheets);
   const blob = new Blob([workbook], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
   const url = URL.createObjectURL(blob);
@@ -145,10 +263,24 @@ function downloadAccountTemplate() {
   }]);
 }
 
+function downloadStoreLeaderTemplate() {
+  downloadWorkbook("Template_Store_Leader.xlsx", [{
+    name: "DAFTAR AKUN",
+    rows: [
+      ["NAMA", "EMAIL", "PASSWORD DEFAULT", "CODE_STORE", "STORE_NAME", "ROLE"],
+      ["", "", "", "", "", "STORE_LEADER"]
+    ]
+  }]);
+}
+
 export default function App() {
   const [session, setSession] = useState<AuthSession | null>(null);
   const [profile, setProfile] = useState<Profile | null>(null);
   const [stores, setStores] = useState<StoreRow[]>([]);
+  const [masterStockStoreIds, setMasterStockStoreIds] = useState<Set<string>>(new Set());
+  const [masterStockStoresLoading, setMasterStockStoresLoading] = useState(false);
+  const [masterStockStoresError, setMasterStockStoresError] = useState<string | null>(null);
+  const [masterStockActionMessage, setMasterStockActionMessage] = useState<{ text: string; type: string } | null>(null);
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [storeId, setStoreId] = useState("");
   const [email, setEmail] = useState("");
@@ -164,6 +296,7 @@ export default function App() {
   const [stock, setStock] = useState<StockRow[]>([]);
   const [nonImeiStock, setNonImeiStock] = useState<NonImeiStockRow[]>([]);
   const [nonImeiDrafts, setNonImeiDrafts] = useState<Record<string, string>>({});
+  const [nonImeiSectionCollapsed, setNonImeiSectionCollapsed] = useState(false);
   const [activeSession, setActiveSession] = useState<SessionRow | null>(null);
   const [sessionName, setSessionName] = useState("");
   const [imei, setImei] = useState("");
@@ -172,6 +305,8 @@ export default function App() {
   const [scanEventFilter, setScanEventFilter] = useState<"all" | "duplicate">("all");
   const [search, setSearch] = useState("");
   const [history, setHistory] = useState<SessionRow[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyReady, setHistoryReady] = useState(false);
   const [adminSessionHistory, setAdminSessionHistory] = useState<SessionRow[]>([]);
   const [selectedHistoryAccountId, setSelectedHistoryAccountId] = useState<string | null>(null);
   const [selectedAccountSessions, setSelectedAccountSessions] = useState<SessionRow[]>([]);
@@ -179,7 +314,7 @@ export default function App() {
   const [accountHistoryLoading, setAccountHistoryLoading] = useState(false);
   const [scanEvents, setScanEvents] = useState<ScanEvent[]>([]);
   const [onlineUsers, setOnlineUsers] = useState<OnlineUser[]>([]);
-  const [storeOverview, setStoreOverview] = useState<StoreOverview[]>([]);
+  const [storeOverview, setStoreOverview] = useState<StoreOverviewRow[]>([]);
   const [exportSessionId, setExportSessionId] = useState("");
   const [minutesWitness, setMinutesWitness] = useState("");
   const [minutesNotes, setMinutesNotes] = useState("");
@@ -215,10 +350,13 @@ export default function App() {
 
   useEffect(() => {
     if (!supabase) return;
+    const client = supabase;
     if (!session) {
       setProfile(null);
       setProfiles([]);
       setStores([]);
+      setMasterStockStoreIds(new Set());
+      setMasterStockStoresError(null);
       setStoreId("");
       setActiveSession(null);
       setStock([]);
@@ -227,7 +365,7 @@ export default function App() {
       return;
     }
     (async () => {
-      const { data: profileData, error } = await supabase
+      const { data: profileData, error } = await client
         .from("profiles").select("id,full_name,email,role,store_id,must_change_password").eq("id", session.user.id).maybeSingle();
       if (error) { notify(error.message, "bad"); return; }
       if (!profileData) { notify("Profil akun belum tersedia. Hubungi administrator.", "bad"); return; }
@@ -238,10 +376,10 @@ export default function App() {
         setStoreId("");
         return;
       }
-      const { data: storeData, error: storeError } = await supabase
-        .from("stores").select("id,name").order("name");
+      const { data: storeData, error: storeError } = await fetchAllPages(async (from, to) => await client
+        .from("stores").select("id,name").order("name").order("id").range(from, to));
       if (storeError) { notify(`Gagal memuat daftar toko: ${storeError.message}`, "bad"); return; }
-      const availableStores = (storeData ?? []) as StoreRow[];
+      const availableStores = ((storeData ?? []) as StoreRow[]).filter(store => !isAdminStoreName(store.name));
       setStores(availableStores);
       if (profileData.store_id && availableStores.some(store => store.id === profileData.store_id)) {
         setStoreId(profileData.store_id);
@@ -255,13 +393,20 @@ export default function App() {
 
   const loadStock = async (selectedStore = storeId, selectedSessionId?: string) => {
     if (!supabase || !selectedStore) return;
-    const { data, error } = selectedSessionId
-      ? await supabase.from("session_stock_items").select("imei,brand,device_type")
-        .eq("store_id", selectedStore).eq("session_id", selectedSessionId).order("imei")
-      : await supabase.from("stock_items").select("imei,brand,device_type")
-        .eq("store_id", selectedStore).order("imei");
-    if (error) { notify(error.message, "bad"); return; }
-    setStock((data ?? []).map((row: any) => ({
+    const pageSize = 1000;
+    const data: Array<{ imei: string; brand: string | null; device_type: string | null }> = [];
+    for (let offset = 0; ; offset += pageSize) {
+      const result = selectedSessionId
+        ? await supabase.from("session_stock_items").select("imei,brand,device_type")
+          .eq("store_id", selectedStore).eq("session_id", selectedSessionId).order("imei").range(offset, offset + pageSize - 1)
+        : await supabase.from("stock_items").select("imei,brand,device_type")
+          .eq("store_id", selectedStore).order("imei").range(offset, offset + pageSize - 1);
+      if (result.error) { notify(result.error.message, "bad"); return; }
+      const page = result.data ?? [];
+      data.push(...page);
+      if (page.length < pageSize) break;
+    }
+    setStock(data.map(row => ({
       imei: normalizeImei(row.imei), brand: row.brand || "-", type: row.device_type || "-",
       found: false, method: "", time: ""
     })));
@@ -269,15 +414,29 @@ export default function App() {
 
   const loadNonImeiStock = async (selectedStore = storeId, selectedSessionId?: string) => {
     if (!supabase || !selectedStore) return;
-    const { data, error } = selectedSessionId
-      ? await supabase.from("session_non_imei_stock_items")
-        .select("material,description,expected_quantity,counted_quantity,counted_by_name,counted_at")
-        .eq("store_id", selectedStore).eq("session_id", selectedSessionId).order("material")
-      : await supabase.from("non_imei_stock_items")
-        .select("material,description,expected_quantity")
-        .eq("store_id", selectedStore).order("material");
-    if (error) { notify(`Gagal memuat master data non-IMEI: ${error.message}`, "bad"); return; }
-    setNonImeiStock((data ?? []).map(row => ({
+    const pageSize = 1000;
+    const data: Array<{
+      material: string;
+      description: string | null;
+      expected_quantity: number;
+      counted_quantity?: number | null;
+      counted_by_name?: string | null;
+      counted_at?: string | null;
+    }> = [];
+    for (let offset = 0; ; offset += pageSize) {
+      const result = selectedSessionId
+        ? await supabase.from("session_non_imei_stock_items")
+          .select("material,description,expected_quantity,counted_quantity,counted_by_name,counted_at")
+          .eq("store_id", selectedStore).eq("session_id", selectedSessionId).order("material").range(offset, offset + pageSize - 1)
+        : await supabase.from("non_imei_stock_items")
+          .select("material,description,expected_quantity")
+          .eq("store_id", selectedStore).order("material").range(offset, offset + pageSize - 1);
+      if (result.error) { notify(`Gagal memuat master data non-IMEI: ${result.error.message}`, "bad"); return; }
+      const page = result.data ?? [];
+      data.push(...page);
+      if (page.length < pageSize) break;
+    }
+    setNonImeiStock(data.map(row => ({
       material: row.material,
       description: row.description || "-",
       expected_quantity: Number(row.expected_quantity),
@@ -290,20 +449,147 @@ export default function App() {
     setNonImeiDrafts({});
   };
 
+  async function deleteStoreStock() {
+    if (!supabase || !storeId || profile?.role !== "store_leader") return;
+    if (activeSession) {
+      notify("Tutup sesi opname aktif sebelum menghapus master stok.", "bad");
+      return;
+    }
+    if (historyLoading || !historyReady || history.some(row => !isOpnameComplete(row))) {
+      notify("Selesaikan semua opname sebelumnya hingga 100% sebelum menghapus master stok.", "bad");
+      return;
+    }
+    if (!window.confirm(`Hapus seluruh master stok IMEI dan non-IMEI untuk toko ini? Riwayat sesi tetap tersimpan.`)) return;
+
+    setBusy(true);
+    const { error } = await supabase.rpc("clear_opname_stock", { p_store_id: storeId });
+    setBusy(false);
+    if (error) { notify(`Gagal menghapus master stok: ${error.message}`, "bad"); return; }
+    setStock([]);
+    setNonImeiStock([]);
+    setNonImeiDrafts({});
+    notify("Master stok toko berhasil dihapus. Riwayat sesi tetap tersimpan.", "good");
+  }
+
+  async function deleteStoreMasterStockAsAdmin(store: StoreRow) {
+    if (!supabase || profile?.role !== "super_admin") return;
+    const client = supabase;
+    if (!window.confirm(
+      `Hapus seluruh master stok IMEI dan non-IMEI untuk ${store.name} (${store.id})? Semua sesi opname, hasil scan, riwayat sesi, dan file arsip unggahan akan dihapus permanen, termasuk opname yang belum selesai.`
+    )) return;
+    setMasterStockActionMessage(null);
+    setBusy(true);
+    try {
+      const { data: uploadRows, error: uploadQueryError } = await fetchAllPages(async (from, to) => await client
+        .from("opname_uploads").select("object_path").eq("store_id", store.id)
+        .order("uploaded_at").order("id").range(from, to));
+      if (uploadQueryError) {
+        setMasterStockActionMessage({
+          text: `Gagal memuat arsip unggahan ${store.name}: ${uploadQueryError.message}. Data stok dan sesi belum dihapus.`,
+          type: "bad"
+        });
+        return;
+      }
+
+      const uploadPaths = (uploadRows ?? []).map(row => row.object_path);
+      for (let start = 0; start < uploadPaths.length; start += 100) {
+        const { error: storageError } = await client.storage.from("opname-uploads")
+          .remove(uploadPaths.slice(start, start + 100));
+        if (storageError) {
+          setMasterStockActionMessage({
+            text: `Gagal menghapus arsip unggahan ${store.name}: ${storageError.message}. Sebagian file mungkin sudah terhapus; master stok dan sesi belum dihapus.`,
+            type: "bad"
+          });
+          return;
+        }
+      }
+
+      const { error } = await client.rpc("clear_opname_stock", { p_store_id: store.id });
+      if (error) {
+        setMasterStockActionMessage({
+          text: `Arsip unggahan ${store.name} sudah dihapus, tetapi master stok dan sesi gagal dihapus: ${error.message}. Pastikan migrasi super-admin-clear-store-history sudah dijalankan.`,
+          type: "bad"
+        });
+        return;
+      }
+
+      const remainingChecks = await Promise.all([
+        client.from("stock_items").select("store_id").eq("store_id", store.id).limit(1).maybeSingle(),
+        client.from("non_imei_stock_items").select("store_id").eq("store_id", store.id).limit(1).maybeSingle(),
+        client.from("opname_sessions").select("store_id").eq("store_id", store.id).limit(1).maybeSingle(),
+        client.from("opname_uploads").select("store_id").eq("store_id", store.id).limit(1).maybeSingle()
+      ]);
+      const failedCheck = remainingChecks.find(result => result.error);
+      if (failedCheck?.error) {
+        setMasterStockActionMessage({
+          text: `RPC selesai, tetapi sisa data ${store.name} tidak dapat diverifikasi: ${failedCheck.error.message}. Tekan Perbarui untuk memeriksa ulang.`,
+          type: "bad"
+        });
+        return;
+      }
+      setMasterStockStoresError(null);
+      const remainingLabels = ["master IMEI", "master non-IMEI", "sesi/hasil scan", "arsip unggahan"];
+      const remainingData = remainingChecks.flatMap((result, index) => result.data ? [remainingLabels[index]] : []);
+      if (remainingData.length) {
+        setMasterStockStoreIds(current => new Set(current).add(store.id));
+        setMasterStockActionMessage({
+          text: `Penghapusan ${store.name} belum tuntas; masih ada ${remainingData.join(", ")}. Pastikan migrasi super-admin-clear-store-history sudah dijalankan, lalu coba lagi.`,
+          type: "bad"
+        });
+        return;
+      }
+
+      setAdminSessionHistory(rows => rows.filter(row => row.store_id !== store.id));
+      setSelectedAccountSessions(rows => rows.filter(row => row.store_id !== store.id));
+      setSelectedAccountUploads(rows => rows.filter(row => row.store_id !== store.id));
+      setMasterStockStoreIds(current => {
+        const next = new Set(current);
+        next.delete(store.id);
+        return next;
+      });
+      setMasterStockActionMessage({
+        text: `Master stok, sesi opname, hasil scan, dan arsip unggahan toko ${store.name} berhasil dihapus.`,
+        type: "good"
+      });
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : "kesalahan tidak diketahui";
+      setMasterStockActionMessage({
+        text: `Penghapusan toko ${store.name} gagal: ${detail}. Periksa kembali data toko sebelum mencoba lagi.`,
+        type: "bad"
+      });
+    } finally {
+      setBusy(false);
+    }
+  }
+
   const loadHistory = async (selectedStore = storeId) => {
     if (!supabase || !selectedStore) return;
-    const { data, error } = await supabase
+    const client = supabase;
+    setHistoryLoading(true);
+    setHistoryReady(false);
+    const { data, error } = await client
       .from("opname_sessions").select("*").eq("store_id", selectedStore).order("started_at", { ascending: false }).limit(50);
-    if (error) { notify(`Gagal memuat riwayat sesi: ${error.message}`, "bad"); return; }
+    if (error) {
+      setHistoryLoading(false);
+      notify(`Gagal memuat riwayat sesi: ${error.message}`, "bad");
+      return;
+    }
     const sessions = (data ?? []) as SessionRow[];
     const sessionIds = sessions.map(row => row.id);
     const nonImeiSummary = new Map<string, { uncounted: number; missing: number }>();
     if (sessionIds.length) {
-      const { data: nonImeiItems, error: nonImeiError } = await supabase
+      const { data: nonImeiItems, error: nonImeiError } = await fetchAllPages(async (from, to) => await client
         .from("session_non_imei_stock_items")
-        .select("session_id,expected_quantity,counted_quantity")
-        .in("session_id", sessionIds);
-      if (nonImeiError) { notify(`Gagal memuat kekurangan riwayat SO: ${nonImeiError.message}`, "bad"); return; }
+        .select("session_id,material,expected_quantity,counted_quantity")
+        .in("session_id", sessionIds)
+        .order("session_id")
+        .order("material")
+        .range(from, to));
+      if (nonImeiError) {
+        setHistoryLoading(false);
+        notify(`Gagal memuat kekurangan riwayat SO: ${nonImeiError.message}`, "bad");
+        return;
+      }
       for (const item of nonImeiItems ?? []) {
         const summary = nonImeiSummary.get(item.session_id) ?? { uncounted: 0, missing: 0 };
         if (item.counted_quantity === null) summary.uncounted += 1;
@@ -320,22 +606,28 @@ export default function App() {
     setExportSessionId(current => summarizedSessions.some(row => row.id === current && row.status === "closed")
       ? current
       : summarizedSessions.find(row => row.status === "closed")?.id || "");
+    setHistoryLoading(false);
+    setHistoryReady(true);
   };
 
   const loadAdminSessionHistory = async () => {
     if (!supabase || profile?.role !== "super_admin") return;
-    const { data, error } = await supabase.from("opname_sessions")
-      .select("*").order("started_at", { ascending: false }).limit(1000);
+    const client = supabase;
+    const { data, error } = await fetchAllPages(async (from, to) => await client.from("opname_sessions")
+      .select("*").order("started_at", { ascending: false }).order("id").range(from, to));
     if (error) { notify(`Gagal memuat riwayat sesi seluruh toko: ${error.message}`, "bad"); return; }
     const sessions = (data ?? []) as SessionRow[];
     if (!sessions.length) {
       setAdminSessionHistory([]);
       return;
     }
-    const { data: nonImeiItems, error: nonImeiError } = await supabase
+    const { data: nonImeiItems, error: nonImeiError } = await fetchAllPages(async (from, to) => await client
       .from("session_non_imei_stock_items")
       .select("session_id,expected_quantity,counted_quantity")
-      .in("session_id", sessions.map(row => row.id));
+      .in("session_id", sessions.map(row => row.id))
+      .order("session_id")
+      .order("material")
+      .range(from, to));
     if (nonImeiError) { notify(`Gagal memuat kelengkapan riwayat sesi: ${nonImeiError.message}`, "bad"); return; }
     const nonImeiSummary = new Map<string, { uncounted: number; missing: number }>();
     for (const item of nonImeiItems ?? []) {
@@ -367,12 +659,17 @@ export default function App() {
     setSelectedAccountSessions([]);
     setSelectedAccountUploads([]);
     setAccountHistoryLoading(true);
+    const client = supabase;
     const [createdSessions, scanEventsForAccount, nonImeiCountsForAccount, uploadedFiles] = await Promise.all([
-      supabase.from("opname_sessions").select("id").eq("created_by", accountId),
-      supabase.from("scan_events").select("session_id").eq("scanned_by", accountId),
-      supabase.from("session_non_imei_stock_items").select("session_id").eq("counted_by", accountId),
-      supabase.from("opname_uploads").select("id,store_id,file_name,object_path,file_size,uploaded_at,retention_policy,expires_at")
-        .eq("uploaded_by", accountId).order("uploaded_at", { ascending: false }).limit(1000)
+      fetchAllPages(async (from, to) => await client.from("opname_sessions")
+        .select("id").eq("created_by", accountId).order("id").range(from, to)),
+      fetchAllPages(async (from, to) => await client.from("scan_events")
+        .select("session_id").eq("scanned_by", accountId).order("session_id").order("id").range(from, to)),
+      fetchAllPages(async (from, to) => await client.from("session_non_imei_stock_items")
+        .select("session_id").eq("counted_by", accountId).order("session_id").order("material").range(from, to)),
+      fetchAllPages(async (from, to) => await client.from("opname_uploads")
+        .select("id,store_id,file_name,object_path,file_size,uploaded_at,retention_policy,expires_at")
+        .eq("uploaded_by", accountId).order("uploaded_at", { ascending: false }).order("id").range(from, to))
     ]);
     if (accountHistoryRequest.current !== requestId) return;
     const queryError = createdSessions.error || scanEventsForAccount.error || nonImeiCountsForAccount.error || uploadedFiles.error;
@@ -395,8 +692,8 @@ export default function App() {
       return;
     }
 
-    const { data, error } = await supabase.from("opname_sessions").select("*")
-      .in("id", [...sessionIds]).order("started_at", { ascending: false }).limit(1000);
+    const { data, error } = await fetchAllPages(async (from, to) => await client.from("opname_sessions").select("*")
+      .in("id", [...sessionIds]).order("started_at", { ascending: false }).order("id").range(from, to));
     if (accountHistoryRequest.current !== requestId) return;
     setAccountHistoryLoading(false);
     if (error) { notify(`Gagal memuat sesi akun: ${error.message}`, "bad"); return; }
@@ -452,6 +749,8 @@ export default function App() {
   }
 
   useEffect(() => {
+    setHistory([]);
+    setHistoryReady(false);
     if (!storeId) return;
     (async () => {
       const { data, error } = await supabase!
@@ -634,7 +933,7 @@ export default function App() {
     if (!supabase) return;
     const { data, error } = await supabase.rpc("get_store_so_overview");
     if (error) { notify(`Gagal memuat ringkasan SO toko: ${error.message}`, "bad"); return; }
-    setStoreOverview((data ?? []) as StoreOverview[]);
+    setStoreOverview(prioritizeIncompleteStores(excludeAdminStore((data ?? []) as StoreOverviewRow[])));
   };
 
   const loadProfiles = async () => {
@@ -645,12 +944,115 @@ export default function App() {
     setProfiles((data ?? []) as Profile[]);
   };
 
+  const loadMasterStockStoreIds = async () => {
+    if (!supabase || profile?.role !== "super_admin") return;
+    const client = supabase;
+    setMasterStockStoresLoading(true);
+    setMasterStockStoresError(null);
+    const { data, error } = await client.rpc("get_stores_with_data_to_clear");
+    const rpcStoreIds = ((data ?? []) as Array<{ store_id: string }>).map(row => row.store_id);
+    if (!error && rpcStoreIds.length) {
+      setMasterStockStoreIds(new Set(rpcStoreIds));
+      setMasterStockStoresLoading(false);
+      return;
+    }
+
+    const { data: storeRows, error: storesError } = await fetchAllPages(async (from, to) => await client
+      .from("stores").select("id,name").order("name").order("id").range(from, to));
+    if (storesError) {
+      const detail = error ? `${error.message}; ${storesError.message}` : storesError.message;
+      setMasterStockStoresError(detail);
+      setMasterStockStoresLoading(false);
+      notify(`Gagal memuat toko yang masih memiliki data untuk dihapus: ${detail}`, "bad");
+      return;
+    }
+
+    const candidateStores = ((storeRows ?? []) as StoreRow[]).filter(store => !isAdminStoreName(store.name));
+    const storeIdsWithData = new Set<string>();
+    for (let offset = 0; offset < candidateStores.length; offset += 5) {
+      const batch = candidateStores.slice(offset, offset + 5);
+      const checks = await Promise.all(batch.map(async store => {
+        const results = await Promise.all([
+          client.from("stock_items").select("store_id").eq("store_id", store.id).limit(1).maybeSingle(),
+          client.from("non_imei_stock_items").select("store_id").eq("store_id", store.id).limit(1).maybeSingle(),
+          client.from("opname_sessions").select("store_id").eq("store_id", store.id).limit(1).maybeSingle(),
+          client.from("opname_uploads").select("store_id").eq("store_id", store.id).limit(1).maybeSingle()
+        ]);
+        const failedQuery = results.find(result => result.error);
+        return {
+          storeId: store.id,
+          hasData: results.some(result => result.data !== null),
+          error: failedQuery?.error ?? null
+        };
+      }));
+      const failedCheck = checks.find(result => result.error);
+      if (failedCheck?.error) {
+        const detail = failedCheck.error.message;
+        setMasterStockStoresError(detail);
+        setMasterStockStoresLoading(false);
+        notify(`Gagal memeriksa data toko ${failedCheck.storeId}: ${detail}`, "bad");
+        return;
+      }
+      checks.forEach(result => {
+        if (result.hasData) storeIdsWithData.add(result.storeId);
+      });
+    }
+
+    setMasterStockStoreIds(storeIdsWithData);
+    setMasterStockStoresLoading(false);
+  };
+
+  async function deleteAccount(account: Profile) {
+    if (!supabase || profile?.role !== "super_admin") return;
+    if (account.id === profile.id) {
+      notify("Super Admin tidak dapat menghapus akunnya sendiri.", "bad");
+      return;
+    }
+    if (!window.confirm(
+      `Hapus akun ${account.full_name || account.email || account.id}? Pengguna tidak dapat login lagi dan akun akan dihapus dari daftar. Riwayat sesi, scan, dan file tetap disimpan.`
+    )) return;
+
+    setBusy(true);
+    const { error } = await supabase.functions.invoke("admin-delete-user", {
+      body: { user_id: account.id }
+    });
+    setBusy(false);
+    if (error) {
+      let detail = error.message;
+      if (error.context instanceof Response) {
+        try {
+          const responseBody: unknown = await error.context.clone().json();
+          if (responseBody && typeof responseBody === "object" && "error" in responseBody
+            && typeof responseBody.error === "string") {
+            detail = responseBody.error;
+          }
+        } catch {
+          detail = error.message;
+        }
+      }
+      notify(`Gagal menghapus akun: ${detail}`, "bad");
+      return;
+    }
+
+    setProfiles(current => current.filter(row => row.id !== account.id));
+    setOnlineUsers(current => current.filter(row => row.user_id !== account.id));
+    if (selectedHistoryAccountId === account.id) {
+      accountHistoryRequest.current += 1;
+      setSelectedHistoryAccountId(null);
+      setSelectedAccountSessions([]);
+      setSelectedAccountUploads([]);
+      setAccountHistoryLoading(false);
+    }
+    notify(`Akun ${account.full_name || account.email || account.id} berhasil dihapus dari daftar dan akses login dicabut.`, "good");
+  }
+
   useEffect(() => {
     if (!profile) return;
     if (profile.role === "super_admin") {
       loadProfiles();
       loadOnlineUsers();
       loadAdminSessionHistory();
+      loadMasterStockStoreIds();
     }
     if (profile.role === "tsh") loadStoreOverview();
   }, [profile]);
@@ -685,7 +1087,7 @@ export default function App() {
 
   const foundCount = useMemo(() => stock.filter(row => row.found).length, [stock]);
   const hasClosedSessionHistory = history.some(row => row.status === "closed");
-  const showSessionWorkspace = Boolean(activeSession) || !hasClosedSessionHistory;
+  const showSessionWorkspace = Boolean(activeSession);
   const progress = stock.length ? Math.round(foundCount / stock.length * 100) : 0;
   const nonImeiTotals = useMemo(() => nonImeiStock.reduce((totals, row) => ({
     expected: totals.expected + row.expected_quantity,
@@ -812,26 +1214,36 @@ export default function App() {
       notify("Hanya Store Leader yang dapat mengimpor stok.", "bad");
       return;
     }
+    if (historyLoading || !historyReady || history.some(row => !isOpnameComplete(row))) {
+      notify("Selesaikan semua opname sebelumnya hingga 100% sebelum memasukkan file stok baru.", "bad");
+      return;
+    }
+    const client = supabase;
     let serialRows: unknown[][];
     let nonImeiRows: unknown[][] = [];
     try {
       if (file.name.toLowerCase().endsWith(".csv")) {
-        serialRows = parseCsv(await file.text());
+        const rows = parseDelimitedText(await file.text());
+        if (hasNonImeiMasterHeaders(rows)) {
+          serialRows = [];
+          nonImeiRows = rows;
+        } else {
+          serialRows = rows;
+        }
       } else if (file.name.toLowerCase().endsWith(".xlsx")) {
         const { default: readXlsxFile } = await import("read-excel-file/browser");
         const sheets = await readXlsxFile(file);
-        const imeiSheet = sheets.find(sheet => normalizeSheetName(sheet.sheet) === "masterdataimei");
-        const nonImeiSheet = sheets.find(sheet => normalizeSheetName(sheet.sheet) === "masterdatanonimei");
+        const imeiSheet = sheets.find(sheet => normalizeSheetName(sheet.sheet) === "masterdataimei")
+          ?? sheets.find(sheet => hasImeiMasterHeaders(sheet.data));
+        const nonImeiSheet = sheets.find(sheet => normalizeSheetName(sheet.sheet) === "masterdatanonimei")
+          ?? sheets.find(sheet => hasNonImeiMasterHeaders(sheet.data));
         if (imeiSheet || nonImeiSheet) {
-          if (!imeiSheet || !nonImeiSheet) {
-            throw new Error("Template harus memiliki sheet master data imei dan master data non imei.");
-          }
-          serialRows = imeiSheet.data;
-          nonImeiRows = nonImeiSheet.data;
-        } else if (sheets[0]) {
+          serialRows = imeiSheet?.data ?? [];
+          nonImeiRows = nonImeiSheet?.data ?? [];
+        } else if (sheets.length === 1) {
           serialRows = sheets[0].data;
         } else {
-          throw new Error("File Excel tidak memiliki sheet data.");
+          throw new Error("Header IMEI atau Material/Actual Inventory tidak ditemukan pada sheet Excel.");
         }
       } else {
         throw new Error("Format file tidak didukung. Pilih CSV atau Excel .xlsx.");
@@ -841,14 +1253,20 @@ export default function App() {
       notify(`Gagal membaca file stok: ${detail}`, "bad");
       return;
     }
-    let imeiItems: ImeiImportItem[];
-    let nonImeiItems: NonImeiImportItem[];
-    let rowsWithoutSerial: number;
+    let imeiItems: ImeiImportItem[] = [];
+    let nonImeiItems: NonImeiImportItem[] = [];
+    let rowsWithoutSerial = 0;
+    let duplicateImeiRows = 0;
+    let imeiRowsRead = 0;
     try {
-      const parsedImei = parseImeiMaster(serialRows);
-      imeiItems = parsedImei.items;
-      rowsWithoutSerial = parsedImei.rowsWithoutSerial;
-      nonImeiItems = nonImeiRows.length ? parseNonImeiMaster(nonImeiRows) : [];
+      if (serialRows.length) {
+        const parsedImei = parseImeiMaster(serialRows);
+        imeiItems = parsedImei.items;
+        rowsWithoutSerial = parsedImei.rowsWithoutSerial;
+        duplicateImeiRows = parsedImei.duplicateRows;
+        imeiRowsRead = parsedImei.rowsRead;
+      }
+      if (nonImeiRows.length) nonImeiItems = parseNonImeiMaster(nonImeiRows);
     } catch (error) {
       const detail = error instanceof Error ? error.message : "format data tidak valid";
       notify(`Stok tidak diimpor: ${detail}`, "bad");
@@ -860,8 +1278,20 @@ export default function App() {
     }
 
     const fileExtension = file.name.toLowerCase().endsWith(".csv") ? "csv" : "xlsx";
-    const objectPath = `${storeId}/${session.user.id}/${crypto.randomUUID()}.${fileExtension}`;
+    const uploadId = crypto.randomUUID();
+    const objectPath = `${storeId}/${session.user.id}/${uploadId}.${fileExtension}`;
     setBusy(true);
+    const previousUploads = await fetchAllPages(async (from, to) => await client.from("opname_uploads")
+      .select("id,object_path")
+      .eq("store_id", storeId)
+      .order("uploaded_at")
+      .range(from, to));
+    if (previousUploads.error) {
+      setBusy(false);
+      notify(`Stok tidak diimpor karena arsip file lama gagal diperiksa: ${previousUploads.error.message}`, "bad");
+      return;
+    }
+
     const { error: uploadError } = await supabase.storage.from("opname-uploads").upload(objectPath, file, {
       contentType: file.type || (fileExtension === "csv" ? "text/csv" : "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
     });
@@ -872,6 +1302,7 @@ export default function App() {
     }
 
     const { error: recordError } = await supabase.from("opname_uploads").insert({
+      id: uploadId,
       store_id: storeId,
       uploaded_by: session.user.id,
       file_name: file.name,
@@ -894,11 +1325,63 @@ export default function App() {
       p_imei_items: imeiItems,
       p_non_imei_items: nonImeiItems
     });
+    if (error) {
+      const { error: storageCleanupError } = await supabase.storage.from("opname-uploads").remove([objectPath]);
+      let metadataCleanupError: string | null = null;
+      if (!storageCleanupError) {
+        const { error: deleteError } = await supabase.from("opname_uploads").delete().eq("object_path", objectPath);
+        metadataCleanupError = deleteError?.message ?? null;
+      }
+      setBusy(false);
+      notify(
+        `Stok gagal diimpor: ${error.message}`
+        + (storageCleanupError ? ` File baru gagal dibersihkan dari penyimpanan: ${storageCleanupError.message}` : "")
+        + (metadataCleanupError ? ` Catatan arsip file baru gagal dibersihkan: ${metadataCleanupError}` : ""),
+        "bad"
+      );
+      return;
+    }
+
+    if (previousUploads.data.length) {
+      const oldObjectPaths = previousUploads.data.map(upload => upload.object_path);
+      const oldUploadIds = previousUploads.data.map(upload => upload.id);
+      const { error: oldStorageError } = await supabase.storage.from("opname-uploads").remove(oldObjectPaths);
+      if (oldStorageError) {
+        setBusy(false);
+        await loadStock(storeId);
+        await loadNonImeiStock(storeId);
+        notify(
+          `Stok baru berhasil diimpor, tetapi file lama gagal dihapus dari penyimpanan: ${oldStorageError.message}. Riwayat opname tetap aman.`,
+          "bad"
+        );
+        return;
+      }
+
+      const { data: deletedUploads, error: oldMetadataError } = await supabase.from("opname_uploads")
+        .delete()
+        .in("id", oldUploadIds)
+        .select("id");
+      if (oldMetadataError || deletedUploads?.length !== oldUploadIds.length) {
+        setBusy(false);
+        await loadStock(storeId);
+        await loadNonImeiStock(storeId);
+        notify(
+          `Stok baru berhasil diimpor dan file lama dihapus, tetapi sebagian catatan arsip lama gagal dihapus${oldMetadataError ? `: ${oldMetadataError.message}` : "."} Riwayat opname tetap aman.`,
+          "bad"
+        );
+        return;
+      }
+    }
+
     setBusy(false);
-    if (error) { notify(`File asli tersimpan di arsip akun, tetapi stok gagal diimpor: ${error.message}`, "bad"); return; }
     await loadStock(storeId);
     await loadNonImeiStock(storeId);
-    notify(`${imeiItems.length} IMEI dan ${nonImeiItems.length} barang non-IMEI berhasil dimuat. Data stok aktif diganti dengan file terbaru; sesi lama tetap tersimpan.${rowsWithoutSerial ? ` ${rowsWithoutSerial} baris tanpa serial/IMEI dilewati karena dianggap tidak ada stok.` : ""}`, "good");
+    notify(
+      `${imeiItems.length} IMEI unik dari ${imeiRowsRead} baris data dan ${nonImeiItems.length} material non-IMEI berhasil dimuat. File upload lama dihapus; riwayat dan snapshot sesi opname tetap tersimpan.`
+      + (rowsWithoutSerial ? ` ${rowsWithoutSerial} baris IMEI tanpa serial dilewati.` : "")
+      + (duplicateImeiRows ? ` ${duplicateImeiRows} baris IMEI duplikat digabung.` : ""),
+      "good"
+    );
   }
 
   async function importAccountsFile(file: File) {
@@ -1191,8 +1674,165 @@ export default function App() {
     notify("Excel Hasil dan Rekap berhasil diunduh. Data scan duplikat tidak disertakan.", "good");
   }
 
+  async function exportOpnamePdf() {
+    if (!supabase) return;
+    const client = supabase;
+    const selectedSession = history.find(row => row.id === exportSessionId && row.status === "closed");
+    if (!selectedSession) {
+      notify("Pilih sesi opname yang sudah selesai untuk membuat PDF.", "bad");
+      return;
+    }
+
+    setBusy(true);
+    const [stockResult, eventsResult, nonImeiResult] = await Promise.all([
+      fetchAllPages(async (from, to) => await client.from("session_stock_items")
+        .select("imei")
+        .eq("session_id", selectedSession.id)
+        .order("imei")
+        .range(from, to)),
+      fetchAllPages(async (from, to) => await client.from("scan_events")
+        .select("id,imei,result,method,scanned_at")
+        .eq("session_id", selectedSession.id)
+        .order("scanned_at")
+        .order("id")
+        .range(from, to)),
+      fetchAllPages(async (from, to) => await client.from("session_non_imei_stock_items")
+        .select("material,expected_quantity,counted_quantity")
+        .eq("session_id", selectedSession.id)
+        .order("material")
+        .range(from, to))
+    ]);
+    setBusy(false);
+
+    if (stockResult.error) { notify(`Gagal memuat master data sesi: ${stockResult.error.message}`, "bad"); return; }
+    if (eventsResult.error) { notify(`Gagal memuat hasil scan sesi: ${eventsResult.error.message}`, "bad"); return; }
+    if (nonImeiResult.error) { notify(`Gagal memuat hasil opname non-IMEI: ${nonImeiResult.error.message}`, "bad"); return; }
+
+    const systemSerial = (stockResult.data ?? []).length;
+    const foundSerialSet = new Set(
+      (eventsResult.data ?? [])
+        .filter(event => event.result === "found")
+        .map(event => normalizeImei(event.imei))
+    );
+    const foundSerial = foundSerialSet.size;
+    const missingSerial = Math.max(systemSerial - foundSerial, 0);
+    const unlistedSerial = (eventsResult.data ?? []).filter(event => event.result === "unlisted").length;
+    const nonImeiRows = nonImeiResult.data ?? [];
+    const systemNonSerial = nonImeiRows.reduce((total, row) => total + Number(row.expected_quantity || 0), 0);
+    const physicalNonSerial = nonImeiRows.reduce((total, row) => total + (row.counted_quantity === null ? 0 : Number(row.counted_quantity || 0)), 0);
+    const uncountedNonSerial = nonImeiRows.filter(row => row.counted_quantity === null).length;
+    const storeName = stores.find(store => store.id === selectedSession.store_id)?.name || selectedSession.store_id;
+    const eventDate = selectedSession.ended_at || selectedSession.started_at;
+    const formattedDate = formatOpnameDate(eventDate);
+
+    const pdf = new jsPDF({ orientation: "landscape", unit: "mm", format: "a4" });
+    const pageWidth = pdf.internal.pageSize.getWidth();
+    const pageHeight = pdf.internal.pageSize.getHeight();
+    pdf.setDrawColor(20, 31, 53);
+    pdf.setLineWidth(1.4);
+    pdf.rect(3, 3, pageWidth - 6, pageHeight - 6);
+
+    try {
+      const logoResponse = await fetch(`${import.meta.env.BASE_URL}erajaya-logo.png`);
+      if (logoResponse.ok) {
+        const logoBlob = await logoResponse.blob();
+        const logoDataUrl = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result));
+          reader.onerror = () => reject(reader.error);
+          reader.readAsDataURL(logoBlob);
+        });
+        pdf.addImage(logoDataUrl, "PNG", 7, 6, 12, 12);
+      }
+    } catch {
+      pdf.setFillColor(219, 31, 45);
+      pdf.rect(7, 6, 12, 12, "F");
+    }
+
+    pdf.setTextColor(20, 31, 53);
+    pdf.setFont("helvetica", "bold");
+    pdf.setFontSize(13);
+    pdf.text("BERITA ACARA STOCK OPNAME ERAFONE", pageWidth / 2, 14, { align: "center" });
+    pdf.setDrawColor(219, 31, 45);
+    pdf.setLineWidth(0.6);
+    pdf.line(7, 22, pageWidth - 7, 22);
+
+    pdf.setTextColor(20, 31, 53);
+    pdf.setFont("helvetica", "bold");
+    pdf.setFontSize(11);
+    pdf.text("Hari & Tanggal", 10, 31);
+    pdf.text(":", 72, 31);
+    pdf.setFont("helvetica", "normal");
+    pdf.text(formattedDate, 78, 31);
+
+    pdf.setFont("helvetica", "bold");
+    pdf.text("Kode Outlet", 10, 37);
+    pdf.text(":", 72, 37);
+    pdf.setFont("helvetica", "normal");
+    pdf.text(selectedSession.store_id, 78, 37);
+
+    pdf.setFont("helvetica", "bold");
+    pdf.text("Nama Outlet", 10, 43);
+    pdf.text(":", 72, 43);
+    pdf.setFont("helvetica", "normal");
+    pdf.text(storeName, 78, 43);
+
+    pdf.setFont("helvetica", "bold");
+    pdf.text("Hasil Stock Opname Stock Serial dan Stock Non Serial dengan detail sebagai berikut :", 10, 52);
+
+    const drawValueLine = (label: string, value: string | number, y: number) => {
+      pdf.setFont("helvetica", "bold");
+      pdf.text(label, 10, y);
+      pdf.text(":", 72, y);
+      pdf.setFont("helvetica", "normal");
+      pdf.text(String(value), 78, y);
+    };
+    drawValueLine("Stock by System Serial", systemSerial, 63);
+    drawValueLine("Stock by System Non Serial", systemNonSerial, 70);
+    drawValueLine("Stock fisik Serial", foundSerial, 77);
+    drawValueLine("Stock fisik Non Serial", physicalNonSerial, 84);
+    drawValueLine("Selisih Serial / Tidak terdaftar", `${missingSerial} / ${unlistedSerial}`, 91);
+    pdf.setFont("helvetica", "bold");
+    pdf.text("Remark / Keterangan", 10, 98);
+    pdf.text(":", 72, 98);
+    pdf.setFont("helvetica", "normal");
+    const remarkLines = pdf.splitTextToSize(minutesNotes.trim() || "-", pageWidth - 84);
+    pdf.text(remarkLines, 78, 98);
+
+    const signatureHeaderY = Math.max(119, 103 + remarkLines.length * 5);
+    const signatureLineY = signatureHeaderY + 36;
+    const signerNameY = signatureLineY + 6;
+    const signerRoleY = signatureLineY + 13;
+    pdf.setFont("helvetica", "bold");
+    pdf.text("Tanggal,", 10, signatureHeaderY);
+    pdf.setFont("helvetica", "normal");
+    pdf.text(formattedDate, 28, signatureHeaderY);
+
+    pdf.setFont("helvetica", "bold");
+    pdf.text("Mengetahui", pageWidth - 52, signatureHeaderY, { align: "center" });
+    pdf.setFont("helvetica", "normal");
+    pdf.setDrawColor(20, 31, 53);
+    pdf.setLineWidth(0.3);
+    pdf.line(10, signatureLineY, 62, signatureLineY);
+    pdf.line(pageWidth / 2 - 34, signatureLineY, pageWidth / 2 + 18, signatureLineY);
+    pdf.line(pageWidth - 78, signatureLineY, pageWidth - 26, signatureLineY);
+    pdf.text(profile?.full_name || session?.user.email || "-", 10, signerNameY);
+    pdf.text(minutesWitness.trim() || "-", pageWidth / 2 - 34, signerNameY);
+    pdf.text("Store Leader", 10, signerRoleY);
+    pdf.text("ERO PIC", pageWidth / 2 - 34, signerRoleY);
+    pdf.text("TSH", pageWidth - 52, signerRoleY, { align: "center" });
+
+    const safeStoreName = selectedSession.store_id.replace(/[^A-Z0-9_-]/gi, "-");
+    pdf.save(`berita-acara-stock-opname-${safeStoreName}-${selectedSession.started_at.slice(0, 10)}.pdf`);
+    notify(
+      `PDF berita acara berhasil diunduh. Hasil fisik: ${foundSerial} IMEI, ${physicalNonSerial} non-IMEI (${uncountedNonSerial} material belum dihitung).`,
+      "good"
+    );
+  }
+
   async function exportOpnameWorkbook() {
     if (!supabase) return;
+    const client = supabase;
     const selectedSession = history.find(row => row.id === exportSessionId && row.status === "closed");
     if (!selectedSession) {
       notify("Pilih sesi opname yang sudah selesai untuk membuat Excel.", "bad");
@@ -1201,18 +1841,22 @@ export default function App() {
 
     setBusy(true);
     const [stockResult, eventsResult, nonImeiResult] = await Promise.all([
-      supabase.from("session_stock_items")
+      fetchAllPages(async (from, to) => await client.from("session_stock_items")
         .select("imei,brand,device_type")
         .eq("session_id", selectedSession.id)
-        .order("imei"),
-      supabase.from("scan_events")
+        .order("imei")
+        .range(from, to)),
+      fetchAllPages(async (from, to) => await client.from("scan_events")
         .select("id,imei,result,method,scanned_by_name,scanned_at")
         .eq("session_id", selectedSession.id)
-        .order("scanned_at"),
-      supabase.from("session_non_imei_stock_items")
+        .order("scanned_at")
+        .order("id")
+        .range(from, to)),
+      fetchAllPages(async (from, to) => await client.from("session_non_imei_stock_items")
         .select("material,description,expected_quantity,counted_quantity,counted_by_name,counted_at")
         .eq("session_id", selectedSession.id)
         .order("material")
+        .range(from, to))
     ]);
     setBusy(false);
     if (stockResult.error) { notify(`Gagal memuat master data sesi: ${stockResult.error.message}`, "bad"); return; }
@@ -1289,40 +1933,83 @@ export default function App() {
     const found = foundByImei.size;
     const missing = Math.max(0, expected - found);
     const unlisted = events.filter(event => event.result === "unlisted").length;
-    const duplicateCount = events.filter(event => event.result === "duplicate").length;
     const nonImeiExpected = nonImeiMaster.reduce((total, item) => total + item.expected, 0);
     const nonImeiCounted = nonImeiMaster.reduce((total, item) => total + (item.counted ?? 0), 0);
-    const nonImeiUncounted = nonImeiMaster.filter(item => item.counted === null).length;
-    const nonImeiMissing = nonImeiMaster.reduce((total, item) => total
-      + (item.counted === null ? 0 : Math.max(item.expected - item.counted, 0)), 0);
-    const nonImeiSurplus = nonImeiMaster.reduce((total, item) => total
-      + (item.counted === null ? 0 : Math.max(item.counted - item.expected, 0)), 0);
     const storeName = stores.find(store => store.id === selectedSession.store_id)?.name || selectedSession.store_id;
-    const minutesRows: Array<Array<string | number>> = [
-      ["BERITA ACARA STOCK OPNAME", ""],
-      ["Toko", storeName],
-      ["Kode Toko", selectedSession.store_id],
-      ["Nama Sesi", selectedSession.name],
-      ["Waktu Mulai", new Date(selectedSession.started_at).toLocaleString("id-ID")],
-      ["Waktu Selesai", selectedSession.ended_at ? new Date(selectedSession.ended_at).toLocaleString("id-ID") : "-"],
-      ["Stok Sistem IMEI", expected],
-      ["IMEI Ditemukan Fisik", found],
-      ["IMEI Belum Ditemukan", missing],
-      ["IMEI Tidak Terdaftar", unlisted],
-      ["Scan Duplikat", duplicateCount],
-      ["Stok Sistem Non-IMEI", nonImeiExpected],
-      ["Hitungan Fisik Non-IMEI", nonImeiCounted],
-      ["Material Non-IMEI Belum Dihitung", nonImeiUncounted],
-      ["Kekurangan Non-IMEI", nonImeiMissing],
-      ["Kelebihan Non-IMEI", nonImeiSurplus],
-      ["Total Stok Sistem", expected + nonImeiExpected],
-      ["Total Fisik Terdata", found + nonImeiCounted],
-      ["Pernyataan", `Pada sesi ${selectedSession.name}, telah dilakukan pemeriksaan fisik stok IMEI dan non-IMEI di ${storeName}. Rincian hasil tercantum pada sheet Hasil SO.`],
-      ["Catatan", minutesNotes.trim() || "-"],
-      ["Disiapkan oleh", profile?.full_name || session?.user.email || "-"],
-      ["Mengetahui / Saksi", minutesWitness.trim() || "-"],
-      ["Tanda Tangan", "____________________________"]
+    const minutesDate = formatOpnameDate(selectedSession.ended_at || selectedSession.started_at);
+    const minutesSheet = buildOpnameMinutesSheet({
+      storeName,
+      storeCode: selectedSession.store_id,
+      date: minutesDate,
+      systemSerial: expected,
+      systemNonSerial: nonImeiExpected,
+      physicalSerial: found,
+      physicalNonSerial: nonImeiCounted,
+      missingSerial: missing,
+      unlistedSerial: unlisted,
+      notes: minutesNotes.trim() || "-",
+      preparedBy: profile?.full_name || session?.user.email || "-",
+      witness: minutesWitness.trim() || "-"
+    });
+    const minutesMerges = [
+      "A1:L1",
+      "A3:D3", "F3:L3", "A4:D4", "F4:L4", "A5:D5", "F5:L5",
+      "A7:L7",
+      "A8:D8", "F8:L8", "A9:D9", "F9:L9", "A10:D10", "F10:L10",
+      "A11:D11", "F11:L11", "A12:D12", "F12:L12", "A13:D13", "F13:L13",
+      "A15:B15", "C15:D15", "E15:H15", "I15:L15",
+      "A18:D18", "E18:H18", "I18:L18",
+      "A19:D19", "E19:H19", "I19:L19"
     ];
+    const minutesCellStyles: Record<string, number> = {
+      A1: 10,
+      A7: 14,
+      A15: 16,
+      C15: 13,
+      I15: 17,
+      A18: 18,
+      E18: 18,
+      I18: 18,
+      A19: 17,
+      E19: 17,
+      I19: 17
+    };
+    for (const rowNumber of [3, 4, 5, 8, 9, 10, 11, 12, 13]) {
+      minutesCellStyles[`A${rowNumber}`] = 11;
+      minutesCellStyles[`E${rowNumber}`] = 12;
+      minutesCellStyles[`F${rowNumber}`] = rowNumber === 13 ? 15 : 13;
+    }
+    for (let columnIndex = 0; columnIndex < 12; columnIndex++) {
+      minutesCellStyles[`${columnName(columnIndex)}2`] = 20;
+    }
+    for (const columnIndex of [1, 2, 3, 5, 6, 7, 9, 10]) {
+      minutesCellStyles[`${columnName(columnIndex)}17`] = 19;
+    }
+    const minutesCellBorders: Record<string, number> = {};
+    for (let columnIndex = 0; columnIndex < 12; columnIndex++) {
+      const column = columnName(columnIndex);
+      minutesCellBorders[`${column}1`] = columnIndex === 0 ? 15 : columnIndex === 11 ? 16 : 13;
+      minutesCellBorders[`${column}19`] = columnIndex === 0 ? 17 : columnIndex === 11 ? 18 : 14;
+    }
+    for (let rowNumber = 2; rowNumber <= 18; rowNumber++) {
+      minutesCellBorders[`A${rowNumber}`] = rowNumber === 2 ? 21 : 11;
+      minutesCellBorders[`L${rowNumber}`] = rowNumber === 2 ? 22 : 12;
+    }
+    const notesLineCount = (minutesNotes.trim() || "-")
+      .split("\n")
+      .reduce((total, line) => total + Math.max(1, Math.ceil(line.length / 58)), 0);
+    const intro = "Hasil Stock Opname Stock Serial dan Stock Non Serial dengan detail sebagai berikut :";
+    const introLineCount = Math.max(1, Math.ceil(intro.length / 100));
+    let logoImage: Uint8Array;
+    try {
+      const logoResponse = await fetch(`${import.meta.env.BASE_URL}erajaya-logo.png`);
+      if (!logoResponse.ok) throw new Error(`HTTP ${logoResponse.status}`);
+      logoImage = new Uint8Array(await logoResponse.arrayBuffer());
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : "kesalahan tidak diketahui";
+      notify(`Gagal memuat logo ERA untuk Excel: ${detail}`, "bad");
+      return;
+    }
     const safeStoreName = selectedSession.store_id.replace(/[^A-Z0-9_-]/gi, "-");
     downloadWorkbook(`hasil-so-${safeStoreName}-${selectedSession.started_at.slice(0, 10)}.xlsx`, [
       {
@@ -1338,7 +2025,37 @@ export default function App() {
         ]
       },
       { name: "Hasil SO", rows: resultRows },
-      { name: "Berita Acara", rows: minutesRows }
+      {
+        ...minutesSheet,
+        columnWidths: Array.from({ length: 12 }, () => 8.5),
+        rowHeights: {
+          1: 36,
+          2: 4,
+          3: 21,
+          4: 21,
+          5: 21,
+          6: 8,
+          7: Math.max(24, introLineCount * 18),
+          8: 21,
+          9: 21,
+          10: 21,
+          11: 21,
+          12: 21,
+          13: Math.max(21, notesLineCount * 18),
+          14: 10,
+          15: 21,
+          16: 20,
+          17: 28,
+          18: 22,
+          19: 22
+        },
+        mergeCells: minutesMerges,
+        cellStyles: minutesCellStyles,
+        cellBorders: minutesCellBorders,
+        printLandscape: true,
+        hideGridlines: true,
+        logoImage
+      }
     ]);
     notify("Excel 3 sheet berhasil diunduh; master data berisi bagian IMEI dan non-IMEI.", "good");
   }
@@ -1348,6 +2065,10 @@ export default function App() {
     if (!supabase || profile?.role !== "super_admin") return;
     const id = newStoreId.trim().toUpperCase();
     const name = newStoreName.trim();
+    if (isAdminStoreName(name)) {
+      notify("Admin bukan toko dan tidak dapat ditambahkan sebagai toko.", "bad");
+      return;
+    }
     if (!/^[A-Z0-9_-]{2,20}$/.test(id) || !name) {
       notify("Kode toko harus 2-20 karakter dan nama toko wajib diisi.", "bad");
       return;
@@ -1546,8 +2267,31 @@ export default function App() {
         </section>}
 
         {profile?.role === "super_admin" && <section className="card">
+          <div className="section-head"><div><h2>Master stok semua toko</h2>
+            <p className="hint">Menampilkan toko yang masih memiliki master stok, riwayat sesi, atau arsip unggahan. Hapus seluruh data toko tanpa menunggu opname selesai 100%.</p></div>
+            <button className="btn alt" onClick={loadMasterStockStoreIds} disabled={masterStockStoresLoading}>Perbarui</button></div>
+          {masterStockActionMessage && <div className={`status ${masterStockActionMessage.type}`} role="status" aria-live="polite">
+            {masterStockActionMessage.text}
+          </div>}
+          <div className="table-wrap"><table><thead><tr><th>Kode toko</th><th>Nama toko</th><th>Aksi</th></tr></thead>
+            <tbody>{stores.filter(store => masterStockStoreIds.has(store.id)).map(store => <tr key={store.id}>
+              <td className="mono">{store.id}</td><td>{store.name}</td>
+              <td><button className="btn danger" onClick={() => void deleteStoreMasterStockAsAdmin(store)} disabled={busy}>
+                <Trash2 size={15} /> Hapus master stok
+              </button></td>
+            </tr>)}
+              {masterStockStoresError && <tr><td colSpan={3} className="empty">
+                Gagal memuat daftar: {masterStockStoresError}. Pastikan migrasi super-admin-clear-store-history sudah dijalankan.
+              </td></tr>}
+              {!masterStockStoresError && masterStockStoresLoading && <tr><td colSpan={3} className="empty">Memuat toko dengan data yang dapat dihapus...</td></tr>}
+              {!masterStockStoresError && !masterStockStoresLoading && !stores.some(store => masterStockStoreIds.has(store.id))
+                && <tr><td colSpan={3} className="empty">Tidak ada toko dengan data yang dapat dihapus.</td></tr>}
+            </tbody></table></div>
+        </section>}
+
+        {profile?.role === "super_admin" && <section className="card">
           <div className="section-head"><div><h2>Riwayat SO semua toko</h2>
-            <p className="hint">Data sesi dimulai otomatis dihapus setelah 1 bulan. Di panel nama akun, Super Admin dapat menghapus file sumber manual atau memilih penghapusan otomatis satu bulan sejak unggah.</p></div>
+            <p className="hint">Hapus sesi dari toko mana pun di daftar ini atau buka nama akun untuk melihat dan menghapus sesi yang terkait dengan akun. Data sesi dimulai otomatis dihapus setelah 1 bulan.</p></div>
             <button className="btn alt" onClick={loadAdminSessionHistory}>Perbarui</button></div>
           <div className="table-wrap"><table><thead><tr><th>Tanggal mulai</th><th>Toko</th><th>Sesi</th><th>Status</th><th>Stok IMEI</th><th>Dibuat oleh</th><th>Aksi</th></tr></thead>
             <tbody>{adminSessionHistory.map(row => <tr key={row.id}>
@@ -1580,20 +2324,29 @@ export default function App() {
         </section>}
 
         {profile?.role === "tsh" && <section className="card">
-          <div className="section-head"><div><h2>Status opname seluruh toko</h2><p className="hint">Ringkasan diperbarui otomatis setiap 20 detik.</p></div>
+          <div className="section-head"><div><h2>Status opname seluruh toko</h2><p className="hint">Toko yang belum mulai atau belum menyelesaikan SO ditampilkan di urutan atas. Ringkasan diperbarui otomatis setiap 20 detik.</p></div>
             <button className="btn alt" onClick={loadStoreOverview}>Perbarui</button></div>
-          <div className="table-wrap"><table><thead><tr><th>Toko</th><th>Status SO</th><th>Sesi</th><th>Stok sistem</th><th>Fisik</th><th>Kurang</th><th>Lebih</th></tr></thead>
+          <div className="table-wrap"><table><thead><tr><th>Toko</th><th>Status SO</th><th>Sesi</th><th>Stok sistem</th><th>Fisik</th><th>Kurang</th><th>Belum dihitung</th><th>Lebih</th></tr></thead>
             <tbody>{storeOverview.map(row => <tr key={row.store_id}><td>{row.store_name}</td>
-              <td><span className={`pill ${row.status === "closed" ? "ok" : row.status === "active" ? "missing" : ""}`}>{row.status === "active" ? "Sedang SO" : row.status === "closed" ? "Selesai" : "Belum SO"}</span></td>
+              <td><span className={`pill ${isStoreOverviewIncomplete(row) ? "missing" : "ok"}`}>{storeOverviewStatusLabel(row)}</span></td>
               <td>{row.session_name || "-"}</td><td>{row.total_expected}</td><td>{row.total_found}</td>
-              <td>{row.status === "not_started" ? "-" : row.total_missing}</td><td>{row.status === "not_started" ? "-" : row.total_surplus}</td></tr>)}
-              {!storeOverview.length && <tr><td colSpan={7} className="empty">Belum ada data toko.</td></tr>}
+              <td>{row.status === "not_started" ? "-" : row.total_missing}</td>
+              <td>{row.status === "not_started" ? "-" : row.total_uncounted_non_imei}</td>
+              <td>{row.status === "not_started" ? "-" : row.total_surplus}</td></tr>)}
+              {!storeOverview.length && <tr><td colSpan={8} className="empty">Belum ada data toko.</td></tr>}
             </tbody></table></div>
         </section>}
 
         {(profile?.role === "store_leader" || profile?.role === "staff") && <>
         <section className="card">
-          <h2><Upload size={17} /> 1. Daftar stok sistem</h2>
+          <div className="section-head">
+            <h2><Upload size={17} /> 1. Daftar stok sistem</h2>
+            {profile?.role === "store_leader" && <button className="btn danger" onClick={() => void deleteStoreStock()}
+              disabled={!storeId || busy || !!activeSession || historyLoading || !historyReady
+                || history.some(row => !isOpnameComplete(row)) || (!stock.length && !nonImeiStock.length)}>
+              <Trash2 size={15} /> Hapus master stok
+            </button>}
+          </div>
           <div className="row">
             <div className="field"><label>Toko aktif</label><select value={storeId} onChange={event => setStoreId(event.target.value)} disabled={!!activeSession}>
               {!storeId && <option value="">Pilih toko yang ditetapkan</option>}
@@ -1603,13 +2356,17 @@ export default function App() {
               const file = event.target.files?.[0];
               if (file) void importStockFile(file);
               event.currentTarget.value = "";
-            }} disabled={!!activeSession || busy || !storeId} /></div>}
+            }} disabled={!!activeSession || busy || !storeId || historyLoading || !historyReady
+              || history.some(row => !isOpnameComplete(row))} /></div>}
           </div>
           <p className="hint">
             {profile?.role === "staff"
               ? "Karyawan dapat melakukan scan dan melihat riwayat sesi pada toko yang ditetapkan."
-              : "Unggah data baru setelah sesi aktif ditutup. Stok aktif mengikuti file terbaru; arsip unggahan dan snapshot sesi lama tetap tersimpan, sehingga sesi yang belum lengkap dapat dilanjutkan dari riwayat. Template Excel membaca serial dengan prioritas ManufSerialNumber, SN Fisik, lalu Serial Number."}
+              : "File stok baru hanya dapat diunggah atau master stok dihapus setelah semua opname sebelumnya selesai 100%. Seluruh daftar dimuat, termasuk jika melebihi 1.000 baris. File unggahan lama di toko akan dihapus setelah file baru berhasil diimpor; riwayat dan snapshot sesi tetap tersimpan. Template Excel membaca serial dengan prioritas ManufSerialNumber, SN Fisik, lalu Serial Number."}
           </p>
+          {!activeSession && message.text !== "Siap digunakan." && (
+            <div className={`status ${message.type}`} role="status" aria-live="polite">{message.text}</div>
+          )}
           {!storeId && <p className="status bad">Akun belum ditetapkan ke toko. Minta Super Admin memilihkan toko untuk profil Anda.</p>}
         </section>
 
@@ -1693,35 +2450,46 @@ export default function App() {
         </div>
 
         <section className="card">
-          <div className="section-head"><div><h2>5. Opname non-IMEI</h2><p className="hint">Hitung jumlah fisik per material. Stok sistem diambil dari kolom Actual Inventory.</p></div></div>
-          <div className="stats">
-            <div className="stat"><span>Jumlah sistem</span><b>{nonImeiTotals.expected}</b></div>
-            <div className="stat"><span>Jumlah fisik tercatat</span><b>{nonImeiTotals.counted}</b></div>
-            <div className="stat"><span>Material dihitung</span><b>{nonImeiTotals.countedItems}/{nonImeiStock.length}</b></div>
-            <div className="stat"><span>Kurang / lebih</span><b>{nonImeiTotals.missing} / {nonImeiTotals.surplus}</b></div>
+          <div className="section-head">
+            <div><h2>5. Opname non-IMEI</h2><p className="hint">Hitung jumlah fisik per material. Stok sistem diambil dari kolom Actual Inventory. Daftar sesi aktif adalah snapshot saat sesi dimulai; perubahan master berlaku untuk sesi berikutnya.</p></div>
+            <button type="button" className="btn alt" aria-expanded={!nonImeiSectionCollapsed}
+              aria-controls="non-imei-opname-content"
+              onClick={() => setNonImeiSectionCollapsed(collapsed => !collapsed)}>
+              {nonImeiSectionCollapsed ? <><ChevronDown size={15} /> Tampilkan</> : <><ChevronUp size={15} /> Minimalkan</>}
+            </button>
           </div>
-          <div className="table-wrap"><table><thead><tr><th>Material</th><th>Deskripsi</th><th>Stok sistem</th><th>Hitungan fisik</th><th>Selisih fisik - sistem</th><th>Petugas</th><th>Aksi</th></tr></thead>
-            <tbody>{nonImeiStock.map(row => {
-              const difference = row.counted_quantity === null ? null : row.counted_quantity - row.expected_quantity;
-              return <tr key={row.material}>
-                <td className="mono"><strong>{row.material}</strong></td><td>{row.description}</td><td>{row.expected_quantity}</td>
-                <td><input aria-label={`Hitungan fisik ${row.material}`} type="number" min="0" step="any"
-                  value={nonImeiDrafts[row.material] ?? (row.counted_quantity === null ? "" : String(row.counted_quantity))}
-                  onChange={event => setNonImeiDrafts(drafts => ({ ...drafts, [row.material]: event.target.value }))}
-                  disabled={!activeSession || busy} placeholder="Belum dihitung" /></td>
-                <td>{difference === null ? "Belum dihitung" : difference}</td><td>{row.counted_by_name || "-"}</td>
-                <td><button className="btn alt" onClick={() => saveNonImeiCount(row.material)} disabled={!activeSession || busy || !nonImeiDrafts[row.material]?.trim()}>
-                  Simpan hitungan
-                </button></td>
-              </tr>;
-            })}
-              {!nonImeiStock.length && <tr><td colSpan={7} className="empty">Belum ada master data barang non-IMEI untuk toko ini.</td></tr>}
-            </tbody></table></div>
-          {!activeSession && !!nonImeiStock.length && <p className="hint">Mulai sesi opname untuk memasukkan jumlah fisik.</p>}
+          {!nonImeiSectionCollapsed && <div id="non-imei-opname-content">
+            <div className="stats">
+              <div className="stat"><span>Jumlah sistem</span><b>{nonImeiTotals.expected}</b></div>
+              <div className="stat"><span>Jumlah fisik tercatat</span><b>{nonImeiTotals.counted}</b></div>
+              <div className="stat"><span>Material dihitung</span><b>{nonImeiTotals.countedItems}/{nonImeiStock.length}</b></div>
+              <div className="stat"><span>Kurang / lebih</span><b>{nonImeiTotals.missing} / {nonImeiTotals.surplus}</b></div>
+            </div>
+            <div className="table-wrap"><table><thead><tr><th>Material</th><th>Deskripsi</th><th>Stok sistem</th><th>Hitungan fisik</th><th>Selisih fisik - sistem</th><th>Petugas</th><th>Aksi</th></tr></thead>
+              <tbody>{nonImeiStock.map(row => {
+                const difference = row.counted_quantity === null ? null : row.counted_quantity - row.expected_quantity;
+                return <tr key={row.material}>
+                  <td className="mono"><strong>{row.material}</strong></td><td>{row.description}</td><td>{row.expected_quantity}</td>
+                  <td><input aria-label={`Hitungan fisik ${row.material}`} type="number" min="0" step="any"
+                    value={nonImeiDrafts[row.material] ?? (row.counted_quantity === null ? "" : String(row.counted_quantity))}
+                    onChange={event => setNonImeiDrafts(drafts => ({ ...drafts, [row.material]: event.target.value }))}
+                    disabled={!activeSession || busy} placeholder="Belum dihitung" /></td>
+                  <td>{difference === null ? "Belum dihitung" : difference}</td><td>{row.counted_by_name || "-"}</td>
+                  <td><button className="btn alt" onClick={() => saveNonImeiCount(row.material)} disabled={!activeSession || busy || !nonImeiDrafts[row.material]?.trim()}>
+                    Simpan hitungan
+                  </button></td>
+                </tr>;
+              })}
+                {!nonImeiStock.length && <tr><td colSpan={7} className="empty">Belum ada master data barang non-IMEI untuk toko ini.</td></tr>}
+              </tbody></table></div>
+            {!activeSession && !!nonImeiStock.length && <p className="hint">Mulai sesi opname untuk memasukkan jumlah fisik.</p>}
+          </div>}
         </section>
         </> : <section className="card">
-          <h2>Opname ditutup</h2>
-          <p className="hint">Data sesi yang sudah ditutup disimpan di Riwayat sesi toko. Untuk melihat atau memperbaiki kekurangan, klik Lanjutkan sesi pada riwayat yang masih belum lengkap.</p>
+          <h2>{hasClosedSessionHistory ? "Opname ditutup" : "Belum ada sesi aktif"}</h2>
+          <p className="hint">{hasClosedSessionHistory
+            ? "Data stok, scan, dan hitungan sesi tertutup tidak ditampilkan di halaman aktif. Untuk memperbaiki kekurangan, lanjutkan sesi dari riwayat."
+            : "Data stok sesi hanya ditampilkan setelah Store Leader memulai sesi opname."}</p>
         </section>}
 
         <section className="card">
@@ -1754,7 +2522,7 @@ export default function App() {
         </section>
 
         {profile?.role === "store_leader" && <section className="card">
-          <div className="section-head"><div><h2>5. Berita acara & hasil SO</h2><p className="hint">Unduh workbook Excel dengan sheet Master Data, Hasil SO, dan Berita Acara.</p></div></div>
+          <div className="section-head"><div><h2>Berita acara & hasil SO</h2><p className="hint">Data berita acara diisi otomatis dari sesi tertutup. Unduh PDF atau workbook Excel untuk arsip.</p></div></div>
           <div className="row">
             <div className="field wide"><label>Sesi selesai</label><select value={exportSessionId} onChange={event => setExportSessionId(event.target.value)}>
               <option value="">Pilih sesi</option>{history.filter(row => row.status === "closed").map(row => <option key={row.id} value={row.id}>
@@ -1763,8 +2531,11 @@ export default function App() {
             </select></div>
             <div className="field"><label>Nama saksi / mengetahui</label><input value={minutesWitness} onChange={event => setMinutesWitness(event.target.value)} placeholder="Nama saksi" /></div>
             <div className="field wide"><label>Catatan berita acara</label><input value={minutesNotes} onChange={event => setMinutesNotes(event.target.value)} placeholder="Catatan hasil pemeriksaan" /></div>
+            <button className="btn primary" onClick={exportOpnamePdf} disabled={busy || !history.some(row => row.id === exportSessionId && row.status === "closed")}>
+              <Download size={15} /> B.A PDF
+            </button>
             <button className="btn primary" onClick={exportOpnameWorkbook} disabled={busy || !history.some(row => row.id === exportSessionId && row.status === "closed")}>
-              <Download size={15} /> Unduh Excel 3 sheet
+              <Download size={15} /> Unduh Excel
             </button>
           </div>
         </section>}
@@ -1796,10 +2567,11 @@ export default function App() {
             <button className="btn primary" disabled={busy || (inviteRole !== "tsh" && !stores.length)}>Kirim undangan</button>
           </form>
           <h3>Impor akun dari Template_Akun.xlsx</h3>
-          <p className="hint">Template berada di perangkat Anda, bukan otomatis tersedia dari website. Unduh template kosong atau pilih file .xlsx lokal dengan sheet DAFTAR AKUN. Toko baru akan dibuat otomatis jika CODE_STORE dan STORE_NAME diisi. Jika nama toko sama, isi CODE_STORE. Untuk TSH, kosongkan kolom toko. Password default wajib diganti saat login pertama.</p>
+          <p className="hint">Template berada di perangkat Anda, bukan otomatis tersedia dari website. Unduh template kosong atau template Store Leader, lalu pilih file .xlsx lokal dengan sheet DAFTAR AKUN. Toko baru akan dibuat otomatis jika CODE_STORE dan STORE_NAME diisi. Jika nama toko sama, isi CODE_STORE. Untuk TSH, kosongkan kolom toko. Password default wajib diganti saat login pertama.</p>
           <p className="hint">Toko terdaftar: {stores.length ? stores.map(store => `${store.id} — ${store.name}`).join("; ") : "belum ada; daftarkan toko terlebih dahulu."}</p>
           <div className="row admin-form">
             <button type="button" className="btn alt" onClick={downloadAccountTemplate} disabled={busy}><Download size={15} /> Unduh template kosong</button>
+            <button type="button" className="btn alt" onClick={downloadStoreLeaderTemplate} disabled={busy}><Download size={15} /> Template Store Leader</button>
             <div className="field wide"><label>Pilih file template akun</label><input type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
               onChange={event => {
                 const file = event.target.files?.[0];
@@ -1824,7 +2596,10 @@ export default function App() {
                 <option value="staff">Karyawan</option><option value="store_leader">Store Leader</option><option value="tsh">TSH</option><option value="super_admin">Super Admin</option></select></td>
               <td><select value={row.store_id || ""} onChange={event => updateProfileDraft(row.id, "store_id", event.target.value)} disabled={row.id === profile.id || row.role === "tsh" || row.role === "super_admin"}>
                 <option value="">Tidak ditetapkan</option>{stores.map(store => <option key={store.id} value={store.id}>{store.name}</option>)}</select></td>
-              <td><button className="btn alt" onClick={() => saveProfileAccess(row)} disabled={busy || row.id === profile.id}>Simpan akses</button></td></tr>)}
+              <td><div className="row">
+                <button className="btn alt" onClick={() => saveProfileAccess(row)} disabled={busy || row.id === profile.id}>Simpan akses</button>
+                <button className="btn danger" onClick={() => void deleteAccount(row)} disabled={busy || row.id === profile.id}>Hapus akun</button>
+              </div></td></tr>)}
               {!profiles.length && <tr><td colSpan={4} className="empty">Belum ada profil pengguna.</td></tr>}
             </tbody></table></div>
           {selectedHistoryAccountId && <section className="account-session-history" id="account-session-history">

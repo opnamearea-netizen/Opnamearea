@@ -62,3 +62,67 @@ export function buildStockResultAndRecapSheets(
 export function excludeDuplicateScanEvents<T extends { result: string }>(events: T[]): T[] {
   return events.filter(event => event.result !== "duplicate");
 }
+
+export function formatOpnameDate(value: string): string {
+  return new Date(value).toLocaleDateString("id-ID", {
+    timeZone: "Asia/Jakarta",
+    weekday: "long",
+    day: "numeric",
+    month: "long",
+    year: "numeric"
+  });
+}
+
+export type OpnameMinutesData = {
+  storeName: string;
+  storeCode: string;
+  date: string;
+  systemSerial: number;
+  systemNonSerial: number;
+  physicalSerial: number;
+  physicalNonSerial: number;
+  missingSerial: number;
+  unlistedSerial: number;
+  notes: string;
+  preparedBy: string;
+  witness: string;
+};
+
+export function buildOpnameMinutesSheet(data: OpnameMinutesData): ExportSheet {
+  const row = (...cells: Array<string | number>) => [
+    ...cells,
+    ...Array.from({ length: Math.max(0, 12 - cells.length) }, () => "")
+  ];
+  const labelValue = (label: string, value: string | number) => {
+    const cells: Array<string | number> = Array.from({ length: 12 }, () => "");
+    cells[0] = label;
+    cells[4] = ":";
+    cells[5] = value;
+    return cells;
+  };
+
+  return {
+    name: "Berita Acara",
+    rows: [
+      row("BERITA ACARA STOCK OPNAME ERAFONE"),
+      row(),
+      labelValue("Hari & Tanggal", data.date),
+      labelValue("Kode Outlet", data.storeCode),
+      labelValue("Nama Outlet", data.storeName),
+      row(),
+      row("Hasil Stock Opname Stock Serial dan Stock Non Serial dengan detail sebagai berikut :"),
+      labelValue("Stock by System Serial", data.systemSerial),
+      labelValue("Stock by System Non Serial", data.systemNonSerial),
+      labelValue("Stock fisik Serial", data.physicalSerial),
+      labelValue("Stock fisik Non Serial", data.physicalNonSerial),
+      labelValue("Selisih Serial / Tidak terdaftar", `${data.missingSerial} / ${data.unlistedSerial}`),
+      labelValue("Remark / Keterangan", data.notes || "-"),
+      row(),
+      row("Tanggal,", "", data.date, "", "", "", "", "", "Mengetahui"),
+      row(),
+      row(),
+      row(data.preparedBy || "-", "", "", "", data.witness || "-", "", "", "", ""),
+      row("Store Leader", "", "", "", "ERO PIC", "", "", "", "TSH")
+    ]
+  };
+}

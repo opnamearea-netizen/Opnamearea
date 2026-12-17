@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { imeiMatchKey, normalizeImei, parseImeiMaster, parseNonImeiMaster } from "../src/lib/stockImport.ts";
+import {
+  hasImeiMasterHeaders, imeiMatchKey, normalizeImei, parseDelimitedText,
+  parseImeiMaster, parseNonImeiMaster
+} from "../src/lib/stockImport.ts";
 
 test("IMEI serial falls back in the configured column priority and skips rows with no reference", () => {
   const parsed = parseImeiMaster([
@@ -14,6 +17,8 @@ test("IMEI serial falls back in the configured column priority and skips rows wi
 
   assert.deepEqual(parsed.items.map(item => item.imei), ["MANUF/12345", "FISIK23456", "SERIAL34567"]);
   assert.equal(parsed.rowsWithoutSerial, 1);
+  assert.equal(parsed.rowsRead, 4);
+  assert.equal(parsed.duplicateRows, 0);
 });
 
 test("leading Excel apostrophes are removed so imported and scanned serials match", () => {
@@ -31,6 +36,36 @@ test("numeric IMEI matching ignores leading zeroes without changing alphanumeric
   assert.equal(imeiMatchKey("000861360084193156"), imeiMatchKey("861360084193156"));
   assert.equal(imeiMatchKey("0000"), "0");
   assert.notEqual(imeiMatchKey("000ABC123456"), imeiMatchKey("ABC123456"));
+});
+
+test("IMEI parser finds headers after title rows and strips a CSV byte-order mark", () => {
+  const rows = [
+    ["Stock opname toko M027"],
+    ["Kode", "ManufSerialNumber", "Brand Name"],
+    ["1", "'861360084193156", "Vivo"]
+  ];
+  assert.equal(hasImeiMasterHeaders(rows), true);
+  assert.deepEqual(parseImeiMaster(rows).items, [
+    { imei: "861360084193156", brand: "Vivo", device_type: null }
+  ]);
+});
+
+test("CSV parser reads semicolon-separated files with quoted delimiters", () => {
+  assert.deepEqual(parseDelimitedText("\uFEFFIMEI;Brand;Type\r\n861360084193156;Vivo;\"Y11; Black\""), [
+    ["IMEI", "Brand", "Type"],
+    ["861360084193156", "Vivo", "Y11; Black"]
+  ]);
+});
+
+test("IMEI parser reports duplicate source rows after combining them", () => {
+  const parsed = parseImeiMaster([
+    ["IMEI", "Brand"],
+    ["861360084193156", "Vivo"],
+    ["861360084193156", "Vivo"]
+  ]);
+  assert.equal(parsed.items.length, 1);
+  assert.equal(parsed.rowsRead, 2);
+  assert.equal(parsed.duplicateRows, 1);
 });
 
 test("non-IMEI materials use Actual Inventory and aggregate duplicate materials", () => {
@@ -51,7 +86,7 @@ test("non-IMEI materials use Actual Inventory and aggregate duplicate materials"
 test("template sheets with headers but no rows are valid for one-type-only inventory", () => {
   assert.deepEqual(parseImeiMaster([
     ["ManufSerialNumber", "SN Fisik", "Serial Number"]
-  ]), { items: [], rowsWithoutSerial: 0 });
+  ]).items, []);
   assert.deepEqual(parseNonImeiMaster([
     ["Material", "Material description", "Actual Inventory"]
   ]), []);

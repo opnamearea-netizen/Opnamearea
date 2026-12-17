@@ -1,3 +1,5 @@
+import { isAdminStoreName } from "./storeName.ts";
+
 export type AccountTemplateStore = { id: string; name: string };
 export type AccountTemplateRole = "tsh" | "store_leader" | "staff";
 export type AccountTemplateRecord = {
@@ -66,6 +68,9 @@ export function parseAccountTemplate(rows: unknown[][], stores: AccountTemplateS
     if (role !== "tsh") {
       const storeCode = indexes.storeCode >= 0 ? String(row[indexes.storeCode] ?? "").trim().toUpperCase() : "";
       const storeName = indexes.storeName >= 0 ? String(row[indexes.storeName] ?? "").trim() : "";
+      if (storeName && isAdminStoreName(storeName)) {
+        throw new Error(`"Admin" bukan nama toko yang valid pada baris ${rowNumber}.`);
+      }
       let matchedStore: AccountTemplateStore | undefined;
       if (storeCode) {
         matchedStore = stores.find(store => store.id.toUpperCase() === storeCode);
@@ -91,6 +96,9 @@ export function parseAccountTemplate(rows: unknown[][], stores: AccountTemplateS
         matchedStore = byName[0];
       }
       if (!matchedStore) throw new Error(`Toko pada baris ${rowNumber} tidak ditemukan. Periksa CODE_STORE atau STORE_NAME.`);
+      if (isAdminStoreName(matchedStore.name)) {
+        throw new Error(`"Admin" bukan nama toko yang valid pada baris ${rowNumber}.`);
+      }
       storeId = matchedStore.id;
       resolvedStoreName = matchedStore.name;
     }

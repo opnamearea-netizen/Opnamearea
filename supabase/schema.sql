@@ -399,8 +399,15 @@ create policy "super admin read online presence" on public.user_presence
 drop policy if exists "super admin read opname uploads" on public.opname_uploads;
 drop policy if exists "store leader record own opname uploads" on public.opname_uploads;
 drop policy if exists "super admin delete opname uploads" on public.opname_uploads;
+drop policy if exists "store leader read assigned store uploads" on public.opname_uploads;
+drop policy if exists "store leader delete assigned store uploads" on public.opname_uploads;
 create policy "super admin read opname uploads" on public.opname_uploads
   for select to authenticated using (public.current_user_role() = 'super_admin');
+create policy "store leader read assigned store uploads" on public.opname_uploads
+  for select to authenticated using (
+    public.current_user_role() = 'store_leader'
+    and public.can_access_store(store_id)
+  );
 create policy "store leader record own opname uploads" on public.opname_uploads
   for insert to authenticated with check (
     uploaded_by = auth.uid()
@@ -413,16 +420,22 @@ create policy "store leader record own opname uploads" on public.opname_uploads
   );
 create policy "super admin delete opname uploads" on public.opname_uploads
   for delete to authenticated using (public.current_user_role() = 'super_admin');
+create policy "store leader delete assigned store uploads" on public.opname_uploads
+  for delete to authenticated using (
+    public.current_user_role() = 'store_leader'
+    and public.can_access_store(store_id)
+  );
 
 drop policy if exists "store leader read own opname upload objects" on storage.objects;
+drop policy if exists "store leader read assigned store upload objects" on storage.objects;
 drop policy if exists "store leader upload opname objects" on storage.objects;
 drop policy if exists "super admin delete opname objects" on storage.objects;
-create policy "store leader read own opname upload objects" on storage.objects
+drop policy if exists "store leader delete assigned store upload objects" on storage.objects;
+create policy "store leader read assigned store upload objects" on storage.objects
   for select to authenticated using (
     bucket_id = 'opname-uploads'
     and public.current_user_role() = 'store_leader'
     and public.can_access_store((storage.foldername(name))[1])
-    and (storage.foldername(name))[2] = auth.uid()::text
   );
 create policy "store leader upload opname objects" on storage.objects
   for insert to authenticated with check (
@@ -435,6 +448,12 @@ create policy "super admin delete opname objects" on storage.objects
   for delete to authenticated using (
     bucket_id = 'opname-uploads'
     and public.current_user_role() = 'super_admin'
+  );
+create policy "store leader delete assigned store upload objects" on storage.objects
+  for delete to authenticated using (
+    bucket_id = 'opname-uploads'
+    and public.current_user_role() = 'store_leader'
+    and public.can_access_store((storage.foldername(name))[1])
   );
 
 create index if not exists opname_uploads_expired_idx
@@ -492,6 +511,47 @@ revoke insert, update, delete on public.imei_scans, public.scan_events, public.s
 revoke insert, update, delete on public.session_non_imei_stock_items from authenticated;
 revoke insert, update, delete on public.user_presence from authenticated;
 
+create or replace function public.require_complete_store_opname(p_store_id text)
+returns void
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+begin
+  if exists (
+    select 1
+    from public.opname_sessions sessions
+    where sessions.store_id = p_store_id
+      and (
+        sessions.status <> 'closed'
+        or exists (
+          select 1
+          from public.session_stock_items expected
+          where expected.session_id = sessions.id
+            and not exists (
+              select 1
+              from public.scan_events found
+              where found.session_id = sessions.id
+                and found.result = 'found'
+                and upper(regexp_replace(regexp_replace(trim(found.imei), $serial_prefix$^'+$serial_prefix$, ''), '[[:space:]-]', '', 'g'))
+                  = upper(regexp_replace(regexp_replace(trim(expected.imei), $serial_prefix$^'+$serial_prefix$, ''), '[[:space:]-]', '', 'g'))
+            )
+        )
+        or exists (
+          select 1
+          from public.session_non_imei_stock_items items
+          where items.session_id = sessions.id
+            and (items.counted_quantity is null or items.counted_quantity < items.expected_quantity)
+        )
+      )
+  ) then
+    raise exception 'Selesaikan semua opname sebelumnya hingga 100% sebelum memasukkan file baru atau menghapus master stok.';
+  end if;
+end;
+$$;
+
+revoke all on function public.require_complete_store_opname(text) from public;
+
 create or replace function public.import_opname_stock(
   p_store_id text,
   p_imei_items jsonb,
@@ -509,15 +569,21 @@ begin
   if not public.can_access_store(p_store_id) then
     raise exception 'Akun tidak memiliki akses ke toko ini.';
   end if;
+  perform pg_advisory_xact_lock(hashtextextended(p_store_id, 0));
   if exists (
     select 1 from public.opname_sessions
     where store_id = p_store_id and status = 'active'
   ) then
     raise exception 'Tutup sesi opname aktif sebelum memperbarui stok sistem.';
   end if;
+  perform public.require_complete_store_opname(p_store_id);
   if jsonb_typeof(coalesce(p_imei_items, '[]'::jsonb)) <> 'array'
     or jsonb_typeof(coalesce(p_non_imei_items, '[]'::jsonb)) <> 'array' then
     raise exception 'Format data stok tidak valid.';
+  end if;
+  if jsonb_array_length(coalesce(p_imei_items, '[]'::jsonb)) = 0
+    and jsonb_array_length(coalesce(p_non_imei_items, '[]'::jsonb)) = 0 then
+    raise exception 'File tidak berisi data stok yang dapat diimpor.';
   end if;
 
   delete from public.stock_items where store_id = p_store_id;
@@ -542,6 +608,89 @@ begin
     description = excluded.description,
     expected_quantity = excluded.expected_quantity,
     updated_at = now();
+end;
+$$;
+
+create or replace function public.clear_opname_stock(p_store_id text)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_role text := public.current_user_role();
+  v_imei_deleted integer;
+  v_non_imei_deleted integer;
+  v_sessions_deleted integer := 0;
+  v_imei_scans_deleted integer := 0;
+  v_uploads_deleted integer := 0;
+begin
+  if auth.uid() is null or (
+    v_role is distinct from 'store_leader'
+    and v_role is distinct from 'super_admin'
+  ) then
+    raise exception 'Hanya Store Leader atau Super Admin yang dapat menghapus master stok.';
+  end if;
+  if not public.can_access_store(p_store_id) then
+    raise exception 'Akun tidak memiliki akses ke toko ini.';
+  end if;
+
+  perform pg_advisory_xact_lock(hashtextextended(p_store_id, 0));
+  if v_role = 'store_leader' then
+    if exists (
+      select 1 from public.opname_sessions
+      where store_id = p_store_id and status = 'active'
+    ) then
+      raise exception 'Tutup sesi opname aktif sebelum menghapus master stok.';
+    end if;
+    perform public.require_complete_store_opname(p_store_id);
+  else
+    delete from public.imei_scans where store_id = p_store_id;
+    get diagnostics v_imei_scans_deleted = row_count;
+    delete from public.opname_sessions where store_id = p_store_id;
+    get diagnostics v_sessions_deleted = row_count;
+    delete from public.opname_uploads where store_id = p_store_id;
+    get diagnostics v_uploads_deleted = row_count;
+  end if;
+
+  delete from public.stock_items where store_id = p_store_id;
+  get diagnostics v_imei_deleted = row_count;
+  delete from public.non_imei_stock_items where store_id = p_store_id;
+  get diagnostics v_non_imei_deleted = row_count;
+
+  return jsonb_build_object(
+    'imei_deleted', v_imei_deleted,
+    'non_imei_deleted', v_non_imei_deleted,
+    'sessions_deleted', v_sessions_deleted,
+    'imei_scan_results_deleted', v_imei_scans_deleted,
+    'uploads_deleted', v_uploads_deleted
+  );
+end;
+$$;
+
+create or replace function public.get_stores_with_data_to_clear()
+returns table (store_id text)
+language plpgsql
+stable
+security definer
+set search_path = public, pg_temp
+as $$
+begin
+  if auth.uid() is null or public.current_user_role() is distinct from 'super_admin' then
+    raise exception 'Hanya Super Admin yang dapat melihat daftar toko dengan data untuk dihapus.';
+  end if;
+
+  return query
+  select stock.store_id from (
+    select items.store_id from public.stock_items items
+    union
+    select items.store_id from public.non_imei_stock_items items
+    union
+    select sessions.store_id from public.opname_sessions sessions
+    union
+    select uploads.store_id from public.opname_uploads uploads
+  ) stock
+  order by stock.store_id;
 end;
 $$;
 
@@ -608,8 +757,12 @@ end;
 $$;
 
 revoke all on function public.import_opname_stock(text, jsonb, jsonb) from public;
+revoke all on function public.clear_opname_stock(text) from public;
+revoke all on function public.get_stores_with_data_to_clear() from public;
 revoke all on function public.record_non_imei_count(uuid, text, numeric) from public;
 grant execute on function public.import_opname_stock(text, jsonb, jsonb) to authenticated;
+grant execute on function public.clear_opname_stock(text) to authenticated;
+grant execute on function public.get_stores_with_data_to_clear() to authenticated;
 grant execute on function public.record_non_imei_count(uuid, text, numeric) to authenticated;
 
 create or replace function public.update_user_presence(
@@ -709,7 +862,8 @@ returns table (
   total_expected numeric,
   total_found numeric,
   total_missing numeric,
-  total_surplus numeric
+  total_surplus numeric,
+  total_uncounted_non_imei numeric
 )
 language plpgsql
 stable
@@ -717,7 +871,8 @@ security definer
 set search_path = public, pg_temp
 as $$
 begin
-  if public.current_user_role() not in ('super_admin','tsh') then
+  if public.current_user_role() is distinct from 'super_admin'
+    and public.current_user_role() is distinct from 'tsh' then
     raise exception 'Hanya Super Admin atau TSH yang dapat melihat ringkasan seluruh toko.';
   end if;
 
@@ -747,7 +902,8 @@ begin
       sum(greatest(items.expected_quantity - items.counted_quantity, 0))
         filter (where items.counted_quantity is not null) as total_missing,
       sum(greatest(items.counted_quantity - items.expected_quantity, 0))
-        filter (where items.counted_quantity is not null) as total_surplus
+        filter (where items.counted_quantity is not null) as total_surplus,
+      count(*) filter (where items.counted_quantity is null)::numeric as total_uncounted
     from public.session_non_imei_stock_items items
     group by items.session_id
   )
@@ -764,7 +920,8 @@ begin
       coalesce(snapshot.total_expected, latest.total_expected, 0) - coalesce(counts.total_found, 0),
       0
     )::numeric + coalesce(non_imei.total_missing, 0),
-    coalesce(non_imei.total_surplus, 0)
+    coalesce(non_imei.total_surplus, 0),
+    coalesce(non_imei.total_uncounted, 0)
   from public.stores stores
   left join latest_sessions latest on latest.store_id = stores.id
   left join session_counts counts on counts.session_id = latest.id
@@ -1201,5 +1358,7 @@ begin
     'select public.purge_expired_opname_sessions();'
   );
 end $$;
+
+notify pgrst, 'reload schema';
 
 commit;
