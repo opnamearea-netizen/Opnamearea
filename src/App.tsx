@@ -16,8 +16,9 @@ import {
 } from "./lib/stockExport";
 import { isAdminStoreName } from "./lib/storeName";
 import {
-  excludeAdminStore, isStoreOverviewIncomplete, prioritizeIncompleteStores, storeOverviewStatusLabel,
-  type StoreOverviewRow
+  buildStoreOverviewTrend, buildStoreOverviewWeeklyReports, excludeAdminStore, isStoreOverviewIncomplete,
+  prioritizeIncompleteStores, storeOverviewStatusLabel, summarizeStoreOverviewHistory,
+  type StoreOverviewHistoryRow, type StoreOverviewRow
 } from "./lib/storeOverview";
 import {
   hasImeiMasterHeaders, hasNonImeiMasterHeaders, imeiMatchKey, normalizeImei,
@@ -65,6 +66,24 @@ type UploadedFileRow = {
 type ScanEvent = { id: string; imei: string; result: "found" | "duplicate" | "unlisted"; method: string | null; scanned_at: string; scanned_by_name: string | null };
 type OnlineUser = { user_id: string; full_name: string | null; email: string | null; role: UserRole; store_name: string | null; session_name: string | null; last_seen: string; is_doing_opname: boolean };
 const normalizeSheetName = (value: string) => value.trim().toLowerCase().replace(/[^a-z0-9]/g, "");
+
+function formatMonthLabel(monthKey: string) {
+  const [year, month] = monthKey.split("-").map(Number);
+  return new Intl.DateTimeFormat("id-ID", {
+    month: "long",
+    year: "numeric",
+    timeZone: "UTC"
+  }).format(new Date(Date.UTC(year, month - 1, 1)));
+}
+
+function formatWeekRange(weekStart: string, weekEnd: string) {
+  const formatter = new Intl.DateTimeFormat("id-ID", {
+    day: "numeric",
+    month: "short",
+    timeZone: "UTC"
+  });
+  return `${formatter.format(new Date(`${weekStart}T12:00:00Z`))} – ${formatter.format(new Date(`${weekEnd}T12:00:00Z`))}`;
+}
 
 function escapeXml(value: string) {
   return value.replace(/[<>&"']/g, character => ({
@@ -315,6 +334,12 @@ export default function App() {
   const [scanEvents, setScanEvents] = useState<ScanEvent[]>([]);
   const [onlineUsers, setOnlineUsers] = useState<OnlineUser[]>([]);
   const [storeOverview, setStoreOverview] = useState<StoreOverviewRow[]>([]);
+  const [storeOverviewHistory, setStoreOverviewHistory] = useState<StoreOverviewHistoryRow[]>([]);
+  const [storeOverviewHistoryLoading, setStoreOverviewHistoryLoading] = useState(false);
+  const [storeOverviewHistoryError, setStoreOverviewHistoryError] = useState<string | null>(null);
+  const [tshHistorySearch, setTshHistorySearch] = useState("");
+  const [tshHistoryStatus, setTshHistoryStatus] = useState<"all" | "active" | "closed">("all");
+  const [tshReportMonth, setTshReportMonth] = useState("");
   const [exportSessionId, setExportSessionId] = useState("");
   const [minutesWitness, setMinutesWitness] = useState("");
   const [minutesNotes, setMinutesNotes] = useState("");
@@ -357,6 +382,9 @@ export default function App() {
       setStores([]);
       setMasterStockStoreIds(new Set());
       setMasterStockStoresError(null);
+      setStoreOverview([]);
+      setStoreOverviewHistory([]);
+      setStoreOverviewHistoryError(null);
       setStoreId("");
       setActiveSession(null);
       setStock([]);
@@ -931,9 +959,27 @@ export default function App() {
 
   const loadStoreOverview = async () => {
     if (!supabase) return;
-    const { data, error } = await supabase.rpc("get_store_so_overview");
-    if (error) { notify(`Gagal memuat ringkasan SO toko: ${error.message}`, "bad"); return; }
-    setStoreOverview(prioritizeIncompleteStores(excludeAdminStore((data ?? []) as StoreOverviewRow[])));
+    setStoreOverviewHistoryLoading(true);
+    const [overviewResult, historyResult] = await Promise.all([
+      supabase.rpc("get_store_so_overview"),
+      supabase.rpc("get_store_so_history")
+    ]);
+    if (overviewResult.error) {
+      notify(`Gagal memuat ringkasan SO toko: ${overviewResult.error.message}`, "bad");
+    } else {
+      setStoreOverview(prioritizeIncompleteStores(excludeAdminStore((overviewResult.data ?? []) as StoreOverviewRow[])));
+    }
+
+    if (historyResult.error) {
+      setStoreOverviewHistoryError(historyResult.error.message);
+      notify(`Gagal memuat riwayat SO untuk dashboard TSH: ${historyResult.error.message}`, "bad");
+    } else {
+      const historyRows = excludeAdminStore((historyResult.data ?? []) as StoreOverviewHistoryRow[]);
+      setStoreOverviewHistory(historyRows.sort((a, b) => b.started_at.localeCompare(a.started_at)
+        || a.store_name.localeCompare(b.store_name)));
+      setStoreOverviewHistoryError(null);
+    }
+    setStoreOverviewHistoryLoading(false);
   };
 
   const loadProfiles = async () => {
@@ -1096,6 +1142,36 @@ export default function App() {
     missing: totals.missing + (row.counted_quantity === null ? 0 : Math.max(row.expected_quantity - row.counted_quantity, 0)),
     surplus: totals.surplus + (row.counted_quantity === null ? 0 : Math.max(row.counted_quantity - row.expected_quantity, 0))
   }), { expected: 0, counted: 0, countedItems: 0, missing: 0, surplus: 0 }), [nonImeiStock]);
+  const storeOverviewHistorySummary = useMemo(
+    () => summarizeStoreOverviewHistory(storeOverviewHistory),
+    [storeOverviewHistory]
+  );
+  const storeOverviewHistoryTrend = useMemo(
+    () => buildStoreOverviewTrend(storeOverviewHistory),
+    [storeOverviewHistory]
+  );
+  const storeOverviewWeeklyReports = useMemo(
+    () => buildStoreOverviewWeeklyReports(storeOverviewHistory),
+    [storeOverviewHistory]
+  );
+  const storeOverviewReportMonths = useMemo(
+    () => [...new Set(storeOverviewWeeklyReports.map(report => report.monthKey))].sort((a, b) => b.localeCompare(a)),
+    [storeOverviewWeeklyReports]
+  );
+  const selectedStoreOverviewReportMonth = storeOverviewReportMonths.includes(tshReportMonth)
+    ? tshReportMonth
+    : storeOverviewReportMonths[0] || "";
+  const selectedStoreOverviewWeeklyReports = storeOverviewWeeklyReports
+    .filter(report => report.monthKey === selectedStoreOverviewReportMonth);
+  const filteredStoreOverviewHistory = useMemo(() => {
+    const query = tshHistorySearch.trim().toLowerCase();
+    return storeOverviewHistory.filter(row => (tshHistoryStatus === "all" || row.status === tshHistoryStatus)
+      && (!query || `${row.store_name} ${row.session_name}`.toLowerCase().includes(query)));
+  }, [storeOverviewHistory, tshHistorySearch, tshHistoryStatus]);
+  const maxStoreOverviewWeekSessions = Math.max(
+    1,
+    ...storeOverviewHistoryTrend.map(point => point.sessionCount)
+  );
   const filteredStock = useMemo(() => stock.filter(row => {
     const matchesFilter = filter === "all" || (filter === "found" && row.found) || (filter === "missing" && !row.found);
     const query = search.trim().toLowerCase();
@@ -2291,7 +2367,7 @@ export default function App() {
 
         {profile?.role === "super_admin" && <section className="card">
           <div className="section-head"><div><h2>Riwayat SO semua toko</h2>
-            <p className="hint">Hapus sesi dari toko mana pun di daftar ini atau buka nama akun untuk melihat dan menghapus sesi yang terkait dengan akun. Data sesi dimulai otomatis dihapus setelah 1 bulan.</p></div>
+            <p className="hint">Hapus sesi dari toko mana pun di daftar ini atau buka nama akun untuk melihat dan menghapus sesi yang terkait dengan akun. Data sesi dihapus otomatis setelah 12 bulan.</p></div>
             <button className="btn alt" onClick={loadAdminSessionHistory}>Perbarui</button></div>
           <div className="table-wrap"><table><thead><tr><th>Tanggal mulai</th><th>Toko</th><th>Sesi</th><th>Status</th><th>Stok IMEI</th><th>Dibuat oleh</th><th>Aksi</th></tr></thead>
             <tbody>{adminSessionHistory.map(row => <tr key={row.id}>
@@ -2323,19 +2399,148 @@ export default function App() {
             </tbody></table></div>
         </section>}
 
-        {profile?.role === "tsh" && <section className="card">
-          <div className="section-head"><div><h2>Status opname seluruh toko</h2><p className="hint">Toko yang belum mulai atau belum menyelesaikan SO ditampilkan di urutan atas. Ringkasan diperbarui otomatis setiap 20 detik.</p></div>
-            <button className="btn alt" onClick={loadStoreOverview}>Perbarui</button></div>
-          <div className="table-wrap"><table><thead><tr><th>Toko</th><th>Status SO</th><th>Sesi</th><th>Stok sistem</th><th>Fisik</th><th>Kurang</th><th>Belum dihitung</th><th>Lebih</th></tr></thead>
-            <tbody>{storeOverview.map(row => <tr key={row.store_id}><td>{row.store_name}</td>
-              <td><span className={`pill ${isStoreOverviewIncomplete(row) ? "missing" : "ok"}`}>{storeOverviewStatusLabel(row)}</span></td>
-              <td>{row.session_name || "-"}</td><td>{row.total_expected}</td><td>{row.total_found}</td>
-              <td>{row.status === "not_started" ? "-" : row.total_missing}</td>
-              <td>{row.status === "not_started" ? "-" : row.total_uncounted_non_imei}</td>
-              <td>{row.status === "not_started" ? "-" : row.total_surplus}</td></tr>)}
-              {!storeOverview.length && <tr><td colSpan={8} className="empty">Belum ada data toko.</td></tr>}
-            </tbody></table></div>
-        </section>}
+        {profile?.role === "tsh" && <>
+          <section className="card tsh-dashboard">
+            <div className="section-head">
+              <div><h2>Dashboard analisis seluruh sesi</h2>
+                <p className="hint">Analisis sesi 12 bulan terakhir. Minggu dihitung Senin–Minggu berdasarkan waktu Jakarta; dashboard diperbarui setiap 20 detik.</p></div>
+              <button className="btn alt" onClick={loadStoreOverview} disabled={storeOverviewHistoryLoading}>
+                {storeOverviewHistoryLoading ? "Memuat..." : "Perbarui"}
+              </button>
+            </div>
+            {storeOverviewHistoryError && <div className="status bad" role="alert">
+              Gagal memuat analisis riwayat: {storeOverviewHistoryError}. Pastikan migrasi dashboard riwayat TSH sudah dijalankan.
+            </div>}
+            <div className="tsh-kpis">
+              <article className="tsh-kpi"><span>Sesi tersimpan</span><strong>{storeOverviewHistorySummary.sessionCount}</strong></article>
+              <article className="tsh-kpi"><span>Toko dengan riwayat</span><strong>{storeOverviewHistorySummary.storeCount}</strong></article>
+              <article className="tsh-kpi"><span>Selesai 100%</span><strong>{storeOverviewHistorySummary.completedCount}</strong></article>
+              <article className="tsh-kpi"><span>Sedang SO</span><strong>{storeOverviewHistorySummary.activeCount}</strong></article>
+              <article className="tsh-kpi"><span>Belum lengkap</span><strong>{storeOverviewHistorySummary.incompleteCount}</strong></article>
+              <article className="tsh-kpi"><span>Toko belum mulai</span>
+                <strong>{storeOverview.filter(row => row.status === "not_started").length}</strong></article>
+              <article className="tsh-kpi tsh-kpi-progress">
+                <span>Progress hitung seluruh sesi</span>
+                <strong>{storeOverviewHistorySummary.progressPercent}%</strong>
+                <div className="tsh-progress-track">
+                  <span style={{ width: `${storeOverviewHistorySummary.progressPercent}%` }} />
+                </div>
+                <small>{storeOverviewHistorySummary.totalFound.toLocaleString("id-ID")} / {storeOverviewHistorySummary.totalExpected.toLocaleString("id-ID")} unit</small>
+              </article>
+            </div>
+
+            <div className="tsh-analysis-grid">
+              <div className="tsh-analysis-panel">
+                <h3>Tren sesi per minggu</h3>
+                {storeOverviewHistoryTrend.length ? <div className="tsh-trend-list">
+                  {storeOverviewHistoryTrend.map(point => {
+                    const followUpCount = point.sessionCount - point.completedCount;
+                    const weekLabel = new Date(`${point.weekStart}T00:00:00Z`).toLocaleDateString("id-ID", {
+                      day: "numeric", month: "short", timeZone: "UTC"
+                    });
+                    return <div className="tsh-trend-row" key={point.weekStart}>
+                      <div className="tsh-trend-heading"><span>Minggu {weekLabel}</span><b>{point.sessionCount} sesi</b></div>
+                      <div className="tsh-trend-scale" style={{ width: `${point.sessionCount / maxStoreOverviewWeekSessions * 100}%` }}>
+                        <span className="tsh-trend-complete" style={{ width: `${point.completedCount / point.sessionCount * 100}%` }} />
+                        <span className="tsh-trend-followup" style={{ width: `${followUpCount / point.sessionCount * 100}%` }} />
+                      </div>
+                      <small>{point.completedCount} selesai · {followUpCount} perlu tindak lanjut</small>
+                    </div>;
+                  })}
+                  <div className="tsh-chart-legend"><span><i className="complete" />Selesai</span><span><i className="followup" />Aktif / belum lengkap</span></div>
+                </div> : <p className="empty">Belum ada sesi untuk ditampilkan pada tren.</p>}
+              </div>
+              <div className="tsh-analysis-panel">
+                <h3>Rekap akumulasi seluruh sesi</h3>
+                <div className="tsh-variance-list">
+                  <div><span>Stok sistem pada sesi</span><b>{storeOverviewHistorySummary.totalExpected.toLocaleString("id-ID")}</b></div>
+                  <div><span>Terhitung fisik</span><b>{storeOverviewHistorySummary.totalFound.toLocaleString("id-ID")}</b></div>
+                  <div className="attention"><span>Kurang tercatat</span><b>{storeOverviewHistorySummary.totalMissing.toLocaleString("id-ID")}</b></div>
+                  <div className="attention"><span>Barang non-IMEI belum dihitung</span><b>{storeOverviewHistorySummary.totalUncountedNonImei.toLocaleString("id-ID")}</b></div>
+                  <div><span>Lebih tercatat</span><b>{storeOverviewHistorySummary.totalSurplus.toLocaleString("id-ID")}</b></div>
+                </div>
+                <p className="tsh-footnote">Angka stok dan selisih dijumlahkan lintas sesi; stok yang dihitung ulang di sesi berbeda dapat terhitung kembali.</p>
+              </div>
+            </div>
+          </section>
+
+          <section className="card">
+            <div className="section-head"><div><h2>Laporan toko yang melakukan SO per minggu</h2>
+              <p className="hint">Pilih bulan untuk melihat nama toko yang memulai sesi pada setiap minggu kalender Senin–Minggu. Minggu yang melintasi bulan dikelompokkan menurut bulan tanggal mulai sesi.</p></div>
+              <div className="field tsh-month-filter"><label htmlFor="tsh-report-month">Bulan laporan</label>
+                <select id="tsh-report-month" value={selectedStoreOverviewReportMonth}
+                  onChange={event => setTshReportMonth(event.target.value)} disabled={!storeOverviewReportMonths.length}>
+                  {storeOverviewReportMonths.map(month => <option key={month} value={month}>{formatMonthLabel(month)}</option>)}
+                  {!storeOverviewReportMonths.length && <option value="">Belum ada data</option>}
+                </select>
+              </div></div>
+            {selectedStoreOverviewWeeklyReports.length ? <div className="tsh-week-report-list">
+              {selectedStoreOverviewWeeklyReports.map(report => <article className="tsh-week-report" key={`${report.monthKey}-${report.weekStart}`}>
+                <div className="tsh-week-report-heading">
+                  <div><h3>Minggu {formatWeekRange(report.weekStart, report.weekEnd)}</h3>
+                    <p>{report.stores.length} toko · {report.sessionCount} sesi</p></div>
+                </div>
+                <ul className="tsh-week-store-list">
+                  {report.stores.map(store => <li key={store.store_id}>
+                    <div className="tsh-week-store-name"><strong>{store.store_name}</strong><small>{store.store_id} · {store.sessionCount} sesi</small></div>
+                    <div className="tsh-week-store-status">
+                      {store.completedCount > 0 && <span className="pill ok">{store.completedCount} selesai</span>}
+                      {store.activeCount > 0 && <span className="pill missing">{store.activeCount} aktif</span>}
+                      {store.incompleteCount > 0 && <span className="pill missing">{store.incompleteCount} belum lengkap</span>}
+                    </div>
+                  </li>)}
+                </ul>
+              </article>)}
+            </div> : <p className="empty">
+              {storeOverviewHistoryLoading ? "Memuat laporan mingguan..." : "Belum ada sesi pada bulan ini."}
+            </p>}
+          </section>
+
+          <section className="card">
+            <div className="section-head"><div><h2>Riwayat seluruh sesi</h2>
+              <p className="hint">Rincian laporan per sesi opname, dari yang terbaru. Gunakan pencarian atau filter status untuk analisis.</p></div>
+              <span className="report-total">Ditampilkan <b>{filteredStoreOverviewHistory.length}</b> dari <b>{storeOverviewHistory.length}</b> sesi</span></div>
+            <div className="tsh-history-filters">
+              <input aria-label="Cari toko atau sesi" value={tshHistorySearch} onChange={event => setTshHistorySearch(event.target.value)} placeholder="Cari nama toko atau sesi" />
+              <select aria-label="Filter status sesi" value={tshHistoryStatus} onChange={event => setTshHistoryStatus(event.target.value as "all" | "active" | "closed")}>
+                <option value="all">Semua status</option><option value="active">Sedang SO</option><option value="closed">Sesi ditutup</option>
+              </select>
+            </div>
+            <div className="table-wrap"><table><thead><tr><th>Mulai</th><th>Toko</th><th>Sesi</th><th>Status</th><th>Stok sistem</th><th>Fisik</th><th>Progress</th><th>Kurang</th><th>Belum dihitung</th><th>Lebih</th></tr></thead>
+              <tbody>{filteredStoreOverviewHistory.map(row => {
+                const rowProgress = row.total_expected
+                  ? Math.min(Math.round(row.total_found / row.total_expected * 100), 100)
+                  : 0;
+                const completed = row.status === "closed" && !isStoreOverviewIncomplete(row);
+                return <tr key={row.session_id}>
+                  <td>{new Date(row.started_at).toLocaleString("id-ID")}</td><td>{row.store_name}</td><td>{row.session_name}</td>
+                  <td><span className={`pill ${completed ? "ok" : "missing"}`}>{storeOverviewStatusLabel(row)}</span></td>
+                  <td>{row.total_expected.toLocaleString("id-ID")}</td><td>{row.total_found.toLocaleString("id-ID")}</td>
+                  <td><div className="tsh-row-progress"><span>{rowProgress}%</span><div className="tsh-progress-track"><span style={{ width: `${rowProgress}%` }} /></div></div></td>
+                  <td>{row.total_missing.toLocaleString("id-ID")}</td><td>{row.total_uncounted_non_imei.toLocaleString("id-ID")}</td>
+                  <td>{row.total_surplus.toLocaleString("id-ID")}</td>
+                </tr>;
+              })}
+                {!filteredStoreOverviewHistory.length && <tr><td colSpan={10} className="empty">
+                  {storeOverviewHistoryLoading ? "Memuat riwayat sesi..." : storeOverviewHistoryError ? "Riwayat tidak tersedia." : "Tidak ada sesi yang sesuai dengan filter."}
+                </td></tr>}
+              </tbody></table></div>
+          </section>
+
+          <section className="card">
+            <div className="section-head"><div><h2>Status terbaru per toko</h2>
+              <p className="hint">Menampilkan sesi terakhir tiap toko; toko yang belum mulai atau belum selesai berada di urutan atas.</p></div></div>
+            <div className="table-wrap"><table><thead><tr><th>Toko</th><th>Status SO</th><th>Sesi</th><th>Stok sistem</th><th>Fisik</th><th>Kurang</th><th>Belum dihitung</th><th>Lebih</th></tr></thead>
+              <tbody>{storeOverview.map(row => <tr key={row.store_id}><td>{row.store_name}</td>
+                <td><span className={`pill ${isStoreOverviewIncomplete(row) ? "missing" : "ok"}`}>{storeOverviewStatusLabel(row)}</span></td>
+                <td>{row.session_name || "-"}</td><td>{row.total_expected.toLocaleString("id-ID")}</td><td>{row.total_found.toLocaleString("id-ID")}</td>
+                <td>{row.status === "not_started" ? "-" : row.total_missing.toLocaleString("id-ID")}</td>
+                <td>{row.status === "not_started" ? "-" : row.total_uncounted_non_imei.toLocaleString("id-ID")}</td>
+                <td>{row.status === "not_started" ? "-" : row.total_surplus.toLocaleString("id-ID")}</td></tr>)}
+                {!storeOverview.length && <tr><td colSpan={8} className="empty">Belum ada data toko.</td></tr>}
+              </tbody></table></div>
+          </section>
+        </>}
 
         {(profile?.role === "store_leader" || profile?.role === "staff") && <>
         <section className="card">

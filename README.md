@@ -16,7 +16,7 @@ Aplikasi stock opname per toko dengan React + Vite + Supabase.
 - Sesi opname aktif yang dapat diikuti dari beberapa perangkat.
 - Saat tidak ada sesi aktif, panel stok sesi, scan, dan hitungan non-IMEI disembunyikan; hasil dan kekurangan sesi tertutup tetap tersedia di riwayat.
 - Sesi tertutup yang masih memiliki kekurangan IMEI/non-IMEI atau barang non-IMEI belum dihitung dapat dilanjutkan kembali oleh Store Leader toko tersebut.
-- Riwayat dan seluruh data scan sesi otomatis dihapus setelah satu bulan sejak sesi dimulai; sesi aktif juga mengikuti batas waktu ini.
+- Riwayat dan seluruh data scan sesi otomatis dihapus setelah 12 bulan sejak sesi dimulai, termasuk sesi aktif. Sesi tertutup yang belum lengkap hanya dapat dilanjutkan dalam satu bulan pertama.
 - Super Admin memilih retensi file sumber terbaru: hapus manual atau hapus otomatis satu bulan setelah tanggal unggah. Unggahan lama dihapus saat file stok baru berhasil diimpor. File hasil ekspor yang sudah diunduh tetap berada di perangkat pengguna.
 - Super Admin dapat menghapus file sumber akun serta satu sesi beserta semua data scan terkait.
 - Input IMEI manual dan dukungan scanner USB.
@@ -29,14 +29,16 @@ Aplikasi stock opname per toko dengan React + Vite + Supabase.
 - Anti-duplikat atomik di database, termasuk ketika beberapa perangkat scan IMEI yang sama bersamaan.
 - Bunyi serta indikator warna untuk hasil terdaftar, duplikat, dan tidak terdaftar; log scan menampilkan nama karyawan.
 - Rekonsiliasi stok sistem dengan hasil fisik, riwayat sesi, dan rekap status SO toko.
+- Dashboard TSH menganalisis seluruh sesi yang masih tersimpan dengan rekap status, progress, selisih, tren mingguan, filter, dan rincian laporan per sesi.
 - Export hasil opname ke workbook Excel tiga sheet: `Master Data` (bagian IMEI dan non-IMEI), `Hasil SO`, dan `Berita Acara`.
 - Penyimpanan terpusat di Supabase dengan RLS berdasarkan role dan toko.
 
 ## Penyiapan database Supabase
 Project Supabase yang digunakan: `dlignzoahzlpudncotex`.
 
-1. Untuk project yang sudah memakai schema sebelumnya, jalankan `supabase/session-management-migration.sql`, `supabase/upload-archive-migration.sql`, `supabase/scan-unlisted-no-history-migration.sql`, `supabase/stock-replacement-and-imei-match-migration.sql`, `supabase/stock-clear-migration.sql`, `supabase/replace-opname-uploads-on-import-migration.sql`, `supabase/stock-change-requires-complete-opname-migration.sql`, `supabase/super-admin-stock-management-migration.sql`, `supabase/tsh-incomplete-store-overview-migration.sql`, `supabase/super-admin-clear-store-history-migration.sql`, dan `supabase/stock-master-replacement-migration.sql` di SQL Editor. Untuk project baru, jalankan seluruh `supabase/schema.sql`.
+1. Untuk project yang sudah memakai schema sebelumnya, jalankan `supabase/session-management-migration.sql`, `supabase/upload-archive-migration.sql`, `supabase/scan-unlisted-no-history-migration.sql`, `supabase/stock-replacement-and-imei-match-migration.sql`, `supabase/stock-clear-migration.sql`, `supabase/replace-opname-uploads-on-import-migration.sql`, `supabase/stock-change-requires-complete-opname-migration.sql`, `supabase/super-admin-stock-management-migration.sql`, `supabase/tsh-incomplete-store-overview-migration.sql`, `supabase/tsh-opname-history-dashboard-migration.sql`, `supabase/super-admin-clear-store-history-migration.sql`, dan `supabase/stock-master-replacement-migration.sql` di SQL Editor. Untuk project baru, jalankan seluruh `supabase/schema.sql`.
    Migrasi `super-admin-clear-store-history-migration.sql` membuat RPC `public.clear_opname_stock(text)` yang dibutuhkan tombol hapus Super Admin, lalu meminta PostgREST memuat ulang schema. Jika error schema cache masih muncul, jalankan migrasi tersebut kembali di SQL Editor dan pastikan berhasil sampai `commit`.
+   Migrasi `tsh-opname-history-dashboard-migration.sql` membuat RPC `public.get_store_so_history()` untuk laporan mingguan per toko pada dashboard TSH dan mengubah retensi data sesi menjadi 12 bulan. Data sesi yang sudah terhapus sebelum migrasi tidak dapat dipulihkan.
 2. Salin `.env.example` menjadi `.env`.
 3. Ambil anon/publishable key dari Project Settings → API Keys, lalu isi `VITE_SUPABASE_ANON_KEY`.
 4. Jangan gunakan `service_role` key di aplikasi browser.
@@ -57,7 +59,7 @@ File `.env` tidak boleh dimasukkan ke Git. Deploy juga memerlukan `VITE_SUPABASE
 
 ## Hak akses
 - **Super Admin (`opnamearea@gmail.com`):** memantau akun online dan sesi aktif; menghapus master stok per toko beserta sesi, hasil scan, dan arsip unggahan terkait tanpa menunggu opname selesai; menghapus sesi SO dari semua toko atau dari panel akun; menghapus file sumber atau memilih retensi manual/satu bulan sejak unggah; mengelola akun dan toko termasuk mencabut akses serta menghapus profil pengguna. Dashboard operasional opname tidak ditampilkan.
-- **TSH:** melihat status opname seluruh toko, dengan toko belum mulai atau belum selesai ditampilkan lebih atas, termasuk jumlah barang non-IMEI yang belum dihitung.
+- **TSH:** melihat dashboard analisis seluruh riwayat sesi 12 bulan terakhir, laporan toko per minggu dan bulan, tren mingguan, progress dan selisih stok, rincian per sesi, serta status terbaru setiap toko.
 - **Store Leader:** mengelola stok sistem toko, memulai/menutup sesi, scan IMEI yang cocok meski template menambahkan nol di depan, melihat riwayat yang belum lengkap atau selesai, dan mengunduh hasil serta berita acara.
 - **Karyawan:** scan dan melihat progres/riwayat sesi pada toko yang ditetapkan.
 - Akun yang belum ditetapkan ke toko belum bisa menggunakan data toko.
@@ -102,6 +104,6 @@ GitHub Free, Cloudflare Pages Free, Supabase Free, dan VS Code dapat digunakan t
 - Database menerapkan unique constraint `(store_id, imei)` sehingga IMEI yang sama tidak dapat disimpan dua kali pada toko yang sama.
 - Hanya satu hasil `found` untuk kombinasi sesi dan IMEI yang diterima; keputusan dibuat dalam fungsi database agar aman saat scan bersamaan.
 - RLS membatasi Store Leader/Karyawan ke toko penugasannya; TSH hanya menerima ringkasan lintas toko melalui RPC, dan Super Admin dapat memantau presence.
-- Penghapusan otomatis data sesi mengikuti `started_at` (satu bulan kalender), termasuk sesi yang masih aktif. Retensi file sumber terbaru dipilih per file; opsi otomatis mengikuti `uploaded_at` dan dijalankan harian melalui Edge Function serta Supabase Vault. Mengganti stok menghapus file sumber lama, bukan riwayat sesi. Excel hasil unduhan lokal tidak termasuk retensi server.
+- Penghapusan otomatis data sesi mengikuti `started_at` (12 bulan kalender), termasuk sesi yang masih aktif. Retensi file sumber terbaru dipilih per file; opsi otomatis mengikuti `uploaded_at` dan dijalankan harian melalui Edge Function serta Supabase Vault. Mengganti stok menghapus file sumber lama, bukan riwayat sesi. Excel hasil unduhan lokal tidak termasuk retensi server.
 - Database menjadi sumber otorisasi. Jangan menaruh service-role key di aplikasi browser.
 - Lakukan uji akses antar-user dan antar-toko sebelum memasukkan data operasional.
